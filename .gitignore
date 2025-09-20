@@ -1,0 +1,65 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Virtual Environment
+.venv/
+*.egg-info/
+dist/
+build/
+
+# Config files with sensitive data
+bot_config.json
+config.json
+*.key
+*.pem
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Logs
+*.log
+logs/
+
+# Data files
+subscriptions.json
+*.db
+*.sqlite
+*.sqlite3
+
+# Media files
+downloads/
+media/
+*.mp4
+*.jpg
+*.jpeg
+*.png
+*.gif
+
+# Test files
+test_*.py
+*_test.py
+*.test
+.pytest_cache/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Credentials
+.env
+.env.local
+credentials.json
+token.txt

@@ -1,0 +1,56 @@
+{
+  "_comment": "Twitter to Telegram Bot 配置文件",
+  
+  "bot_token": "6421092924:AAGAMku_2vJwdQQ1giq4EMZ_RFG7ELsgWuY",
+  "admin_ids": [1844098478],
+  
+  "check_interval": 3600,
+  "dynamic_polling": {
+    "enabled": false,
+    "base_interval": 3600,
+    "variation_percent": 30,
+    "min_interval": 1800,
+    "max_interval": 7200
+  },
+  "max_concurrent_fetches": 10,
+  "rate_limit_delay": 1.0,
+  "immediate_fetch_on_subscribe": true,
+  
+  "max_video_size_mb": 50,
+  "max_photo_size_mb": 10,
+  "max_animation_size_mb": 50,
+  "max_media_group_size": 10,
+  "send_video_thumbnails": true,
+  "show_video_info": false,
+  
+  "retry_attempts": 3,
+  "retry_delay": 5,
+  "request_timeout": 30,
+  
+  "temp_dir": "temp_media",
+  "subscriptions_file": "subscriptions.db",
+  "tweet_cache_file": "tweet_cache.db",
+  "cache_cleanup_days": 30,
+  
+  "enable_logging": true,
+  "log_level": "INFO",
+  "log_file": null,
+  
+  "scraper_config": {
+    "headless": true,
+    "timeout": 30,
+    "retry_times": 3,
+    "wait_time": 2
+  },
+  
+  "filter_config": {
+    "max_tweet_age_hours": 24,
+    "filter_retweets": false,
+    "filter_replies": false,
+    "min_content_length": 1,
+    "media_only": true,
+    "sliding_window_size": 100,
+    "enable_content_deduplication": true,
+    "enable_timestamp_filtering": true
+  }
+}

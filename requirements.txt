@@ -1,0 +1,22 @@
+# Twitter to Telegram Bot 依赖
+
+# Telegram Bot
+python-telegram-bot==20.7
+
+# HTTP客户端
+aiohttp==3.9.1
+requests==2.31.0
+
+# 异步文件操作
+aiofiles==23.2.0
+
+# Web scraping（已有现有依赖）
+DrissionPage>=4.1.1.2
+lxml>=6.0.1
+websocket-client>=1.8.0
+
+# 数据处理
+openpyxl>=3.1.5
+
+# 系统监控
+psutil>=7.0.0
