@@ -17,7 +17,15 @@ from pathlib import Path
 
 from bot_config import BotConfig
 from subscription_manager import SubscriptionManager
-from telegram_bot import TwitterSubscriptionBot
+# 根据配置选择使用的Bot实现
+try:
+    # 优先尝试使用CF Worker版本
+    from telegram_bot_cf_full import TwitterSubscriptionBotCF as TwitterSubscriptionBot
+    USE_CF_WORKER = True
+except ImportError:
+    # 如果没有CF版本，使用原版
+    from telegram_bot import TwitterSubscriptionBot
+    USE_CF_WORKER = False
 from twitter_fetcher import TwitterFetcher, TweetScheduler
 from telegram_sender import TelegramSender
 
@@ -56,9 +64,14 @@ class BotManager:
             logger.info("正在初始化组件...")
             
             # 创建Bot
+            if USE_CF_WORKER:
+                logger.info("使用 CF Worker 代理版本")
+            else:
+                logger.info("使用标准版本")
             self.bot = TwitterSubscriptionBot(self.config)
             await self.bot.initialize()
-            self.bot.setup_handlers()
+            if hasattr(self.bot, 'setup_handlers'):
+                self.bot.setup_handlers()
             
             # 创建Twitter获取器
             self.twitter_fetcher = TwitterFetcher(self.config)

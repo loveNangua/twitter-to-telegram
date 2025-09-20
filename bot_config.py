@@ -191,6 +191,10 @@ class BotConfig:
         return self.config.get('bot_token', '')
     
     @property
+    def cf_worker_url(self) -> str:
+        return self.config.get('cf_worker_url', 'https://tgbot.adorerx0107.workers.dev')
+    
+    @property
     def check_interval(self) -> int:
         return self.config.get('check_interval', 300)
     
