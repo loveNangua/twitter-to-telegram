@@ -8,6 +8,7 @@ from datetime import datetime
 
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import CommandStart, Command
 from aiogram.types import BotCommand, BotCommandScopeChat
 from aiogram.enums import ParseMode
@@ -29,15 +30,25 @@ class TwitterSubscriptionBotAiogram:
             max_video_size_mb=config.max_video_size_mb
         )
         
+        # 设置默认属性
+        default_properties = DefaultBotProperties(parse_mode=ParseMode.HTML)
+        
         # 创建 Bot 实例（使用 CF Worker）
         if use_cf_worker:
-            session = AiohttpSession(api="https://tgbot.adorerx0107.workers.dev")
+            from aiogram.client.telegram import TelegramAPIServer
+            # 创建自定义 API 服务器配置
+            api_server = TelegramAPIServer(
+                base="https://tgbot.adorerx0107.workers.dev",
+                file="https://tgbot.adorerx0107.workers.dev",
+                is_local=False
+            )
+            session = AiohttpSession(api=api_server)
             logger.info("使用 Cloudflare Worker 代理: https://tgbot.adorerx0107.workers.dev")
         else:
             session = AiohttpSession()
             logger.info("使用官方 Telegram API")
         
-        self.bot = Bot(token=config.bot_token, session=session, parse_mode=ParseMode.HTML)
+        self.bot = Bot(token=config.bot_token, session=session, default=default_properties)
         self.dp = Dispatcher()
         self.bot_info = None
         
