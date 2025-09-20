@@ -22,8 +22,27 @@ class TwitterSubscriptionBotCF:
     def __init__(self, config: BotConfig):
         self.config = config
         self.token = config.bot_token
-        self.base_url = f"{config.cf_worker_url or 'https://tgbot.adorerx0107.workers.dev'}/bot{self.token}"
-        self.client = httpx.AsyncClient(timeout=30.0)
+        
+        # 检测是否使用 CF Worker（通过配置或环境变量控制）
+        import os
+        use_cf_worker = os.getenv('USE_CF_WORKER', 'true').lower() == 'true'
+        
+        if use_cf_worker and config.cf_worker_url:
+            self.base_url = f"{config.cf_worker_url}/bot{self.token}"
+            logger.info(f"使用 CF Worker 代理: {config.cf_worker_url}")
+        else:
+            self.base_url = f"https://api.telegram.org/bot{self.token}"
+            logger.info("使用直接 Telegram API 连接")
+        
+        # 增加超时时间，特别是对于长轮询
+        self.client = httpx.AsyncClient(
+            timeout=httpx.Timeout(
+                connect=10.0,
+                read=60.0,
+                write=10.0,
+                pool=10.0
+            )
+        )
         self.bot_info = None
         
         # 核心组件
@@ -131,12 +150,35 @@ class TwitterSubscriptionBotCF:
             **kwargs
         )
     
-    async def get_updates(self, offset: Optional[int] = None, timeout: int = 30) -> List[Dict]:
+    async def get_updates(self, offset: Optional[int] = None, timeout: int = 25) -> List[Dict]:
         """获取更新"""
         params = {'timeout': timeout}
         if offset:
             params['offset'] = offset
-        return await self.api_call('getUpdates', **params)
+        
+        # 直接使用类的 client，它已经有合适的超时设置
+        try:
+            url = f"{self.base_url}/getUpdates"
+            response = await self.client.post(url, json=params)
+            
+            if response.status_code != 200:
+                logger.error(f"getUpdates HTTP {response.status_code}")
+                return []
+            
+            data = response.json()
+            if not data.get('ok'):
+                logger.error(f"getUpdates 失败: {data.get('description')}")
+                return []
+            
+            return data.get('result', [])
+            
+        except httpx.TimeoutException as e:
+            # 超时是正常的，特别是在长轮询时
+            logger.debug(f"getUpdates 超时 (timeout={timeout}s) - 这是正常的")
+            return []
+        except Exception as e:
+            logger.error(f"getUpdates 异常: {type(e).__name__}: {e}")
+            return []
     
     async def set_my_commands(self, commands: List[Dict]) -> bool:
         """设置 Bot 命令"""
@@ -601,24 +643,46 @@ class TwitterSubscriptionBotCF:
         """运行轮询模式"""
         logger.info("开始轮询接收消息...")
         offset = None
+        error_count = 0
+        max_errors = 10
         
         while True:
             try:
-                updates = await self.get_updates(offset=offset, timeout=30)
+                # 使用正常的长轮询 timeout
+                updates = await self.get_updates(offset=offset, timeout=25)
+                
+                # 重置错误计数
+                if updates:
+                    error_count = 0
                 
                 for update in updates:
                     offset = update['update_id'] + 1
                     
                     # 处理消息
                     if 'message' in update:
-                        await self.handle_message(update['message'])
+                        try:
+                            await self.handle_message(update['message'])
+                        except Exception as e:
+                            logger.error(f"处理消息失败: {e}")
+                
+                # 没有更新时的短暂延迟
+                if not updates:
+                    await asyncio.sleep(1)
                         
             except KeyboardInterrupt:
                 logger.info("收到中断信号")
                 break
             except Exception as e:
-                logger.error(f"轮询错误: {e}")
-                await asyncio.sleep(5)
+                error_count += 1
+                logger.error(f"轮询错误 ({error_count}/{max_errors}): {type(e).__name__}: {e}")
+                
+                # 错误过多时增加延迟
+                if error_count >= max_errors:
+                    logger.warning(f"连续错误达到{max_errors}次，等待30秒")
+                    await asyncio.sleep(30)
+                    error_count = 0
+                else:
+                    await asyncio.sleep(5)
     
     async def stop(self):
         """停止 Bot"""
