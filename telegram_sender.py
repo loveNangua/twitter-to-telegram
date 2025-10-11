@@ -25,13 +25,27 @@ class TelegramSender:
         
         # 创建自定义的HTTP请求配置
         telegram_config = getattr(config, 'telegram_config', {})
-        request = HTTPXRequest(
-            pool_timeout=telegram_config.get('pool_timeout', 120),
-            read_timeout=telegram_config.get('read_timeout', 60),
-            write_timeout=telegram_config.get('write_timeout', 60),
-            connect_timeout=telegram_config.get('connect_timeout', 30),
-            connection_pool_size=telegram_config.get('pool_size', 20)
-        )
+        
+        # 获取代理配置
+        proxy_url = None
+        if hasattr(config, 'get_proxy_url'):
+            proxy_url = config.get_proxy_url()
+        if not proxy_url:
+            proxy_url = self.auto_detect_proxy()
+        
+        request_kwargs = {
+            'pool_timeout': telegram_config.get('pool_timeout', 120),
+            'read_timeout': telegram_config.get('read_timeout', 60),
+            'write_timeout': telegram_config.get('write_timeout', 60),
+            'connect_timeout': telegram_config.get('connect_timeout', 30),
+            'connection_pool_size': telegram_config.get('pool_size', 20)
+        }
+        
+        if proxy_url:
+            request_kwargs['proxy'] = proxy_url
+            logger.info(f"通过代理访问 Telegram API: {proxy_url}")
+        
+        request = HTTPXRequest(**request_kwargs)
         
         # 创建 Bot 实例（暂时不使用 CF Worker）
         self.bot = Bot(token=config.bot_token, request=request)
@@ -444,7 +458,13 @@ class TelegramSender:
                     )
                     
             except Exception as e:
-                logger.error(f"发送媒体组失败: {e}")
+                error_msg = str(e)
+                # 如果是Telegram无法访问URL的错误，降低日志级别（这是正常的，会自动降级处理）
+                if "webpage_media_empty" in error_msg or "webpage_curl_failed" in error_msg:
+                    logger.warning(f"Telegram无法直接访问媒体URL（将自动降级）: {e}")
+                else:
+                    logger.error(f"发送媒体组失败: {e}")
+
                 # 降级为单独发送，必须确保成功
                 success = await self._send_media_individually_with_fallback(chat_id, message, media_list, reply_markup)
                 if not success:
@@ -715,11 +735,21 @@ class TelegramSender:
     
     async def _download_media(self, url: str, temp_dir: Path, filename_prefix: str) -> Optional[Path]:
         """下载媒体文件"""
+        # 确保session存在
+        session_created = False
         if not self.session:
             self.session = aiohttp.ClientSession()
-        
+            session_created = True
+
         try:
-            async with self.session.get(url) as response:
+            # 添加headers模拟浏览器请求，提高成功率
+            headers = {
+                'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                'Accept': 'image/webp,image/apng,image/*,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9',
+            }
+
+            async with self.session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as response:
                 if response.status == 200:
                     # 从Content-Type或URL推断文件扩展名
                     content_type = response.headers.get('Content-Type', '')
@@ -729,17 +759,26 @@ class TelegramSender:
                         ext = '.mp4'
                     else:
                         ext = Path(url).suffix or '.tmp'
-                    
+
                     file_path = temp_dir / f"{filename_prefix}{ext}"
-                    
+
+                    # 下载文件
                     async with aiofiles.open(file_path, 'wb') as f:
                         async for chunk in response.content.iter_chunked(8192):
                             await f.write(chunk)
-                    
+
+                    logger.info(f"成功下载媒体: {file_path.name} ({file_path.stat().st_size / 1024:.1f}KB)")
                     return file_path
+                else:
+                    logger.warning(f"下载媒体失败，HTTP {response.status}: {url}")
         except Exception as e:
             logger.error(f"下载媒体失败 {url}: {e}")
-        
+        finally:
+            # 如果是临时创建的session，关闭它
+            if session_created and self.session:
+                await self.session.close()
+                self.session = None
+
         return None
     
     async def _send_downloaded_media(self, chat_id: str, message: str, downloaded_media: List[Dict]):

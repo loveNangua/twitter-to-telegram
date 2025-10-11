@@ -1,125 +1,49 @@
-# 使用说明 - Twitter to Telegram Bot (使用 CF Worker 代理)
+# 使用说明 - Twitter to Telegram Bot
 
 ## 快速开始
 
-### 1. 激活虚拟环境
+1. **激活虚拟环境**
+   ```bash
+   source venv_new/bin/activate
+   ```
 
+2. **更新配置**
+   - 编辑 `bot_config.json`，填入真实的 `bot_token`、`admin_ids` 等信息。
+   - 如果需要使用本地或系统代理，可调整 `proxy` 段落或环境变量。
+
+3. **启动机器人**
+   ```bash
+   python bot_main.py
+   ```
+   程序会使用 python-telegram-bot 库的轮询模式，直接连接 Telegram 官方 API。
+
+4. **常用命令**（在 Telegram 中输入）
+   - `/start`：欢迎信息
+   - `/help`：使用说明
+   - `/sub username`：订阅 Twitter 用户，可一次多个
+   - `/unsub username`：取消订阅
+   - `/list`：查看当前订阅
+   - `/stats`：查看统计信息
+   - `/fetch username`：立即获取指定用户的最新推文
+   - `/admin_stats` / `/admin_broadcast` / `/setinterval` 等管理员命令（需要在配置中列出管理员 ID）
+
+## 连接测试
+
+确认配置无误后，可运行：
 ```bash
-# 激活虚拟环境
-source venv_new/bin/activate
+python bot_main.py --test-connection
 ```
+脚本会尝试调用 `getMe`，用于验证 Token 和网络连通性。
 
-### 2. 运行 Bot
+## 日志与排查
 
-#### 方式一：使用 aiogram（推荐，支持 CF Worker）
-```bash
-python start_aiogram_bot.py
-```
+- 默认日志输出在控制台；如需持久化，可在 `bot_config.json` 中填入 `log_file`。
+- 查看实时输出：`tail -f bot.log`（若配置了日志文件）。
+- 如果 Bot 没有响应，优先确认网络代理、Token、以及机器人是否加入目标群聊并拥有发送权限。
 
-#### 方式二：直接测试连接
-```bash
-python telegram_bot_aiogram.py
-```
+## 维护提示
 
-### 3. Bot 命令
+- 定期备份 `subscriptions.db` 与 `tweet_cache.db`，避免意外丢失订阅与缓存。
+- 运行完毕后可执行 `deactivate` 退出虚拟环境。
+- 如需运行测试或调试，可参考仓库中的 `test_*` 脚本。
 
-在 Telegram 中使用以下命令：
-
-**基础命令：**
-- `/start` - 开始使用机器人
-- `/help` - 显示帮助信息
-- `/sub username1 username2` - 订阅Twitter用户（支持批量）
-- `/unsub username` - 取消订阅
-- `/list` - 查看当前订阅列表
-- `/stats` - 查看统计信息
-- `/fetch username` - 手动获取指定用户的推文
-
-**管理员命令：**
-- `/admin_stats` - 查看全局统计
-- `/admin_broadcast 消息` - 向所有群聊广播
-- `/setinterval 秒数` - 设置轮询间隔
-- `/setbatch 数量` - 设置批处理大小
-
-## 文件清理
-
-如果需要清理项目中的无用文件：
-
-```bash
-# 1. 备份分析文档
-mkdir -p backup/docs
-mv memory_*.md long_term_memory_*.md incremental_*.md backup/docs/
-
-# 2. 删除测试文件
-rm -f test_*.py *_test.py
-
-# 3. 删除数据库临时文件
-rm -f *.db-shm *.db-wal
-
-# 4. 删除旧的代理配置文件
-rm -f configure_proxy.py fix_proxy_detection.py update_bot_proxy.py telegram_api_simple.py
-
-# 5. 备份并删除旧版Bot（可选）
-mkdir -p backup/old_bot
-mv telegram_bot.py telegram_sender.py backup/old_bot/
-```
-
-## 配置说明
-
-确保 `bot_config.json` 中包含以下配置：
-
-```json
-{
-    "bot_token": "YOUR_BOT_TOKEN",
-    "admin_ids": [YOUR_ADMIN_ID],
-    "subscriptions_file": "subscriptions.json",
-    "max_video_size_mb": 50,
-    "check_interval": 1800,
-    "immediate_fetch_on_subscribe": true
-}
-```
-
-## CF Worker 代理
-
-Bot 已配置使用您的 Cloudflare Worker 代理：
-- 代理地址：`https://tgbot.adorerx0107.workers.dev`
-- 无需额外配置，自动使用代理访问 Telegram API
-
-## 故障排除
-
-### 1. Bot 无法连接
-- 检查 CF Worker 是否正常工作
-- 确认 Bot Token 正确
-- 检查网络连接
-
-### 2. 命令无响应
-- 确认已将 Bot 添加到群聊
-- 检查 Bot 是否有发送消息权限
-- 查看日志文件 `bot_aiogram.log`
-
-### 3. 订阅无效
-- 确认Twitter用户名正确（不需要@符号）
-- 检查 `subscriptions.json` 文件
-
-## 日志查看
-
-```bash
-# 实时查看日志
-tail -f bot_aiogram.log
-
-# 查看错误日志
-grep ERROR bot_aiogram.log
-```
-
-## Git 操作
-
-```bash
-# 保存当前进度
-git add -A
-git commit -m "您的提交信息"
-
-# 查看状态
-git status
-
-# 查看提交历史
-git log --oneline
-```

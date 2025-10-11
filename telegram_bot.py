@@ -23,11 +23,17 @@ class TwitterSubscriptionBot:
         self.config = config
         self.subscription_manager = SubscriptionManager(config.subscriptions_file)
         self.telegram_sender = TelegramSender(config)
+        
         self.twitter_converter = TwitterToTelegramConverter(
             max_video_size_mb=config.max_video_size_mb
         )
         self.application = None
         self.bot_info = None
+        self._stop_event: Optional[asyncio.Event] = None
+        self._health_check_task: Optional[asyncio.Task] = None
+        self._last_update_time: Optional[datetime] = None
+        # 当健康检查发现长时间没有更新时请求重启轮询
+        self._restart_requested: bool = False
     
     async def initialize(self):
         """初始化机器人"""
@@ -35,13 +41,19 @@ class TwitterSubscriptionBot:
         if not await self.telegram_sender.test_connection():
             raise Exception("Bot连接失败，请检查Token")
         
+        # 创建 Application
+        if not self.application:
+            self._create_application()
+        
+        # 初始化 Application，确保后续可以安全访问 bot 实例
+        await self.application.initialize()
+
         # 获取Bot信息
-        bot = Bot(token=self.config.bot_token)
-        self.bot_info = await bot.get_me()
+        self.bot_info = await self.application.bot.get_me()
         logger.info(f"Bot已连接: @{self.bot_info.username}")
         
         # 设置Bot命令菜单
-        await self.setup_bot_commands(bot)
+        await self.setup_bot_commands(self.application.bot)
     
     async def setup_bot_commands(self, bot: Bot):
         """设置Bot命令菜单"""
@@ -53,6 +65,7 @@ class TwitterSubscriptionBot:
                 BotCommand("sub", "订阅Twitter用户"),
                 BotCommand("unsub", "取消订阅Twitter用户"),
                 BotCommand("list", "查看订阅列表"),
+                BotCommand("index", "查看订阅索引(用于搜索)"),
                 BotCommand("stats", "查看统计信息"),
                 BotCommand("fetch", "手动获取推文"),
             ]
@@ -124,128 +137,172 @@ class TwitterSubscriptionBot:
     
     async def start_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """处理 /start 命令"""
-        chat_id = update.effective_chat.id
-        chat_type = update.effective_chat.type
-        user = update.effective_user
-        
-        # 添加调试日志
-        logger.info(f"收到 /start 命令，用户: {user.id}, 群聊: {chat_id}, 类型: {chat_type}")
-        
-        welcome_message = (
-            f"🤖 *Twitter 订阅机器人* @{self.bot_info.username}\n\n"
-            "我可以帮你订阅Twitter用户，并将他们的推文转发到这里。\n\n"
-            "*可用命令:*\n"
-            "• `/sub` 或 `/subscribe` - 订阅用户\n"
-            "• `/unsub` 或 `/unsubscribe` - 取消订阅\n"
-            "• `/list` 或 `/show` - 查看当前订阅列表\n"
-            "• `/stats` - 查看订阅统计\n"
-            "• `/fetch` 或 `/get` - 手动获取推文\n"
-            "• `/help` - 显示帮助信息\n\n"
-            f"*当前聊天:* {chat_type}\n"
-            f"*聊天ID:* `{chat_id}`\n"
-            f"*用户:* {user.first_name or 'Unknown'}"
-        )
-        
-        await self._safe_reply(
-            update,
-            welcome_message,
-            parse_mode=ParseMode.MARKDOWN,
-            disable_web_page_preview=True
-        )
+        try:
+            # 更新最后接收消息的时间
+            self._last_update_time = datetime.now()
+            
+            chat_id = update.effective_chat.id
+            chat_type = update.effective_chat.type
+            user = update.effective_user
+            
+            # 添加调试日志
+            logger.info(f"✅ 收到 /start 命令，用户: {user.id} (@{user.username}), 群聊: {chat_id}, 类型: {chat_type}")
+            
+            welcome_message = (
+                f"🤖 *Twitter 订阅机器人* @{self.bot_info.username}\n\n"
+                "我可以帮你订阅Twitter用户，并将他们的推文转发到这里。\n\n"
+                "*可用命令:*\n"
+                "• `/sub` 或 `/subscribe` - 订阅用户\n"
+                "• `/unsub` 或 `/unsubscribe` - 取消订阅\n"
+                "• `/list` 或 `/show` - 查看当前订阅列表\n"
+                "• `/stats` - 查看订阅统计\n"
+                "• `/fetch` 或 `/get` - 手动获取推文\n"
+                "• `/help` - 显示帮助信息\n\n"
+                f"*当前聊天:* {chat_type}\n"
+                f"*聊天ID:* `{chat_id}`\n"
+                f"*用户:* {user.first_name or 'Unknown'}"
+            )
+            
+            await self._safe_reply(
+                update,
+                welcome_message,
+                parse_mode=ParseMode.MARKDOWN,
+                disable_web_page_preview=True
+            )
+            logger.info(f"✅ /start 命令回复成功，用户: {user.id}")
+        except Exception as e:
+            logger.error(f"❌ 处理 /start 命令失败: {e}", exc_info=True)
+            try:
+                await update.message.reply_text("❌ 处理命令时发生错误，请稍后重试")
+            except Exception:
+                pass
     
     async def help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """处理 /help 命令"""
-        help_text = (
-            "📖 *使用说明*\n\n"
-            "*订阅用户:*\n"
-            "`/subscribe elonmusk bitcoin` 或 `/sub elonmusk bitcoin`\n"
-            "可以同时订阅多个用户，用空格分隔\n\n"
-            "*取消订阅:*\n"
-            "`/unsubscribe elonmusk` 或 `/unsub elonmusk`\n"
-            "同样支持批量取消订阅\n\n"
-            "*查看订阅:*\n"
-            "`/list` - 显示当前群聊的所有订阅\n"
-            "`/stats` - 显示详细统计信息\n\n"
-            "*手动获取:*\n"
-            "`/fetch elonmusk` 或 `/get bitcoin` - 立即获取指定用户的推文\n"
-            "只能获取已订阅用户的推文\n\n"
-            "*管理员命令:*\n"
-            "`/admin_stats` - 全局统计（仅管理员）\n"
-            "`/admin_broadcast 消息` - 全局广播（仅管理员）\n"
-            "`/setinterval [秒]` - 设置/查看轮询间隔（仅管理员）\n"
-            "`/setbatch 数量` - 设置批处理大小（仅管理员）\n"
-            "`/dynamic` - 动态轮询设置（仅管理员）\n\n"
-            "*注意事项:*\n"
-            "• 用户名不需要@符号\n"
-            "• 每个群聊的订阅列表是独立的\n"
-            "• 机器人需要能够发送消息到群聊"
-        )
-        
-        await self._safe_reply(
-            update,
-            help_text,
-            parse_mode=ParseMode.MARKDOWN
-        )
+        try:
+            # 更新最后接收消息的时间
+            self._last_update_time = datetime.now()
+            
+            user = update.effective_user
+            logger.info(f"✅ 收到 /help 命令，用户: {user.id} (@{user.username})")
+            
+            help_text = (
+                "📖 *使用说明*\n\n"
+                "*订阅用户:*\n"
+                "`/subscribe elonmusk bitcoin` 或 `/sub elonmusk bitcoin`\n"
+                "可以同时订阅多个用户，用空格分隔\n\n"
+                "*取消订阅:*\n"
+                "`/unsubscribe elonmusk` 或 `/unsub elonmusk`\n"
+                "同样支持批量取消订阅\n\n"
+                "*查看订阅:*\n"
+                "`/list` - 显示当前群聊的所有订阅\n"
+                "`/index` - 显示可搜索的订阅索引（井号标签）\n"
+                "`/stats` - 显示详细统计信息\n\n"
+                "*手动获取:*\n"
+                "`/fetch elonmusk` 或 `/get bitcoin` - 立即获取指定用户的推文\n"
+                "只能获取已订阅用户的推文\n\n"
+                "*管理员命令:*\n"
+                "`/admin_stats` - 全局统计（仅管理员）\n"
+                "`/admin_broadcast 消息` - 全局广播（仅管理员）\n"
+                "`/setinterval [秒]` - 设置/查看轮询间隔（仅管理员）\n"
+                "`/setbatch 数量` - 设置批处理大小（仅管理员）\n"
+                "`/dynamic` - 动态轮询设置（仅管理员）\n\n"
+                "*注意事项:*\n"
+                "• 用户名不需要@符号\n"
+                "• 每个群聊的订阅列表是独立的\n"
+                "• 订阅变化时会自动发送索引消息\n"
+                "• 可以在Telegram中搜索 #用户名 快速定位"
+            )
+            
+            await self._safe_reply(
+                update,
+                help_text,
+                parse_mode=ParseMode.MARKDOWN
+            )
+            logger.info(f"✅ /help 命令回复成功，用户: {user.id}")
+        except Exception as e:
+            logger.error(f"❌ 处理 /help 命令失败: {e}", exc_info=True)
+            try:
+                await update.message.reply_text("❌ 处理命令时发生错误，请稍后重试")
+            except Exception:
+                pass
     
     async def sub_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """处理 /sub 命令"""
-        chat_id = update.effective_chat.id
-        user = update.effective_user
-        
-        # 添加调试日志
-        logger.info(f"收到订阅命令，用户: {user.id}, 群聊: {chat_id}, 参数: {context.args}")
-        
-        # 检查是否提供了用户名
-        if not context.args:
-            await self._safe_reply(
-                update,
-                "❌ 请提供要订阅的用户名\n"
-                "例如: `/sub elonmusk twitter`",
-                parse_mode=ParseMode.MARKDOWN
+        try:
+            # 更新最后接收消息的时间
+            self._last_update_time = datetime.now()
+            
+            chat_id = update.effective_chat.id
+            user = update.effective_user
+            
+            # 添加调试日志
+            logger.info(f"✅ 收到订阅命令，用户: {user.id} (@{user.username}), 群聊: {chat_id}, 参数: {context.args}")
+            
+            # 检查是否提供了用户名
+            if not context.args:
+                await self._safe_reply(
+                    update,
+                    "❌ 请提供要订阅的用户名\n"
+                    "例如: `/sub elonmusk twitter`",
+                    parse_mode=ParseMode.MARKDOWN
+                )
+                return
+            
+            
+            # 添加订阅
+            result = self.subscription_manager.add_subscriptions(
+                str(chat_id), 
+                context.args
             )
-            return
+            
+            # 构建回复消息
+            message_parts = []
+            
+            if result['newly_subscribed']:
+                users = ', '.join([f"@{u}" for u in result['newly_subscribed']])
+                message_parts.append(f"✅ 成功订阅: {users}")
+            
+            if result['already_subscribed']:
+                users = ', '.join([f"@{u}" for u in result['already_subscribed']])
+                message_parts.append(f"ℹ️ 已经订阅: {users}")
+            
+            if not message_parts:
+                message_parts.append("❌ 没有添加任何订阅")
+            
+            # 添加当前订阅数量
+            current_subs = self.subscription_manager.get_subscriptions(str(chat_id))
+            message_parts.append(f"\n📊 当前订阅数: {len(current_subs)}")
+            
+            await self._safe_reply(update, '\n'.join(message_parts))
+            
+            # 记录日志
+            logger.info(f"✅ /sub 命令处理成功，用户 {user.id} 在群聊 {chat_id} 添加订阅: {result['newly_subscribed']}")
+            
+            # 动态更新 user_batch_size
+            if result['newly_subscribed']:
+                self.config.update_user_batch_size_from_db()
+            
+            # 发送订阅列表索引消息
+            if result['newly_subscribed']:
+                await self._send_subscription_index(update, str(chat_id))
+            
+            # 立即获取新订阅用户的推文（如果配置启用）
+            if result['newly_subscribed'] and self.config.immediate_fetch_on_subscribe:
+                await self._fetch_new_subscriptions_immediately(result['newly_subscribed'], str(chat_id))
         
-        
-        # 添加订阅
-        result = self.subscription_manager.add_subscriptions(
-            str(chat_id), 
-            context.args
-        )
-        
-        # 构建回复消息
-        message_parts = []
-        
-        if result['newly_subscribed']:
-            users = ', '.join([f"@{u}" for u in result['newly_subscribed']])
-            message_parts.append(f"✅ 成功订阅: {users}")
-        
-        if result['already_subscribed']:
-            users = ', '.join([f"@{u}" for u in result['already_subscribed']])
-            message_parts.append(f"ℹ️ 已经订阅: {users}")
-        
-        if not message_parts:
-            message_parts.append("❌ 没有添加任何订阅")
-        
-        # 添加当前订阅数量
-        current_subs = self.subscription_manager.get_subscriptions(str(chat_id))
-        message_parts.append(f"\n📊 当前订阅数: {len(current_subs)}")
-        
-        await self._safe_reply(update, '\n'.join(message_parts))
-        
-        # 记录日志
-        user = update.effective_user
-        logger.info(f"用户 {user.id} 在群聊 {chat_id} 添加订阅: {result['newly_subscribed']}")
-        
-        # 动态更新 user_batch_size
-        if result['newly_subscribed']:
-            self.config.update_user_batch_size_from_db()
-        
-        # 立即获取新订阅用户的推文（如果配置启用）
-        if result['newly_subscribed'] and self.config.immediate_fetch_on_subscribe:
-            await self._fetch_new_subscriptions_immediately(result['newly_subscribed'], str(chat_id))
+        except Exception as e:
+            logger.error(f"❌ 处理 /sub 命令失败: {e}", exc_info=True)
+            try:
+                await update.message.reply_text("❌ 处理订阅命令时发生错误，请稍后重试")
+            except Exception:
+                pass
     
     async def unsub_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """处理 /unsub 命令"""
+        # 更新最后接收消息的时间
+        self._last_update_time = datetime.now()
+        
         chat_id = update.effective_chat.id
         
         # 检查是否提供了用户名
@@ -291,9 +348,16 @@ class TwitterSubscriptionBot:
         # 动态更新 user_batch_size
         if result['removed']:
             self.config.update_user_batch_size_from_db()
+        
+        # 发送订阅列表索引消息
+        if result['removed']:
+            await self._send_subscription_index(update, str(chat_id))
     
     async def list_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """处理 /list 命令"""
+        # 更新最后接收消息的时间
+        self._last_update_time = datetime.now()
+        
         chat_id = update.effective_chat.id
         subscriptions = self.subscription_manager.get_subscriptions(str(chat_id))
         
@@ -315,7 +379,7 @@ class TwitterSubscriptionBot:
             line = ' '.join([f"@{u}" for u in group])
             message += f"{line}\n"
         
-        # 不再显示订阅上限信息
+        message += f"\n💡 提示: 使用 `/index` 查看可搜索的标签索引"
         
         await self._safe_reply(
             update,
@@ -324,8 +388,19 @@ class TwitterSubscriptionBot:
             disable_web_page_preview=True
         )
     
+    async def index_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """处理 /index 命令 - 显示订阅索引"""
+        # 更新最后接收消息的时间
+        self._last_update_time = datetime.now()
+        
+        chat_id = update.effective_chat.id
+        await self._send_subscription_index(update, str(chat_id))
+    
     async def stats_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """处理 /stats 命令"""
+        # 更新最后接收消息的时间
+        self._last_update_time = datetime.now()
+        
         chat_id = update.effective_chat.id
         subscriptions = self.subscription_manager.get_subscriptions(str(chat_id))
         
@@ -412,11 +487,14 @@ class TwitterSubscriptionBot:
     
     async def fetch_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """处理 /fetch 命令 - 手动获取指定用户的推文"""
+        # 更新最后接收消息的时间
+        self._last_update_time = datetime.now()
+        
         chat_id = update.effective_chat.id
         user = update.effective_user
         
         # 添加调试日志
-        logger.info(f"收到手动获取命令，用户: {user.id}, 群聊: {chat_id}, 参数: {context.args}")
+        logger.info(f"✅ 收到手动获取命令，用户: {user.id} (@{user.username}), 群聊: {chat_id}, 参数: {context.args}")
         
         if not context.args:
             await self._safe_reply(
@@ -453,11 +531,51 @@ class TwitterSubscriptionBot:
         # 记录日志
         logger.info(f"用户 {user.id} 在群聊 {chat_id} 手动获取推文: {subscribed_users}")
     
+    async def _send_subscription_index(self, update: Update, chat_id: str):
+        """发送订阅列表索引消息，用于Telegram搜索"""
+        try:
+            subscriptions = self.subscription_manager.get_subscriptions(chat_id)
+            
+            if not subscriptions:
+                logger.info(f"群聊 {chat_id} 订阅列表为空，跳过索引消息")
+                return
+            
+            # 生成井号标签格式的索引消息
+            # 每行最多10个标签，避免消息过长
+            tags_per_line = 10
+            index_lines = []
+            
+            for i in range(0, len(subscriptions), tags_per_line):
+                batch = subscriptions[i:i+tags_per_line]
+                line = ' '.join([f"#{username}" for username in batch])
+                index_lines.append(line)
+            
+            # 构建完整的索引消息（不使用Markdown，避免特殊字符解析错误）
+            index_message = "📑 当前订阅索引 (共 {} 个用户)\n\n{}".format(
+                len(subscriptions),
+                '\n'.join(index_lines)
+            )
+            
+            # 发送索引消息（纯文本，不使用Markdown）
+            await self._safe_reply(
+                update,
+                index_message,
+                parse_mode=None  # 不使用任何格式解析
+            )
+            
+            logger.info(f"✅ 已发送订阅索引消息到群聊 {chat_id}，包含 {len(subscriptions)} 个用户")
+            
+        except Exception as e:
+            logger.error(f"❌ 发送订阅索引消息失败: {e}", exc_info=True)
+    
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """处理普通消息（用于调试）"""
         user = update.effective_user
         chat_id = update.effective_chat.id
         message_text = update.message.text
+        
+        # 更新最后接收消息的时间
+        self._last_update_time = datetime.now()
         
         logger.info(f"收到普通消息，用户: {user.id}, 群聊: {chat_id}, 内容: {message_text}")
         
@@ -472,6 +590,42 @@ class TwitterSubscriptionBot:
             "• /fetch 用户名 - 立即获取推文\n"
             "• /list - 查看订阅列表"
         )
+    
+    async def _health_check_loop(self):
+        """健康检查循环，定期检查连接状态"""
+        check_interval = 180  # 3分钟检查一次（提高检查频率）
+        
+        while True:
+            try:
+                if self._stop_event and self._stop_event.is_set():
+                    logger.info("健康检查循环停止")
+                    break
+                
+                await asyncio.sleep(check_interval)
+                
+                # 检查是否长时间没有收到更新（放宽检测，避免误报）
+                if self._last_update_time:
+                    time_since_update = (datetime.now() - self._last_update_time).total_seconds()
+                    if time_since_update > 7200:  # 超过2小时才重启（避免过于敏感）
+                        logger.warning(f"⚠️ 长时间未收到Telegram更新 ({time_since_update/60:.1f}分钟)，准备重启轮询以自愈")
+                        # 触发自愈重启
+                        self.request_restart()
+                
+                # 尝试调用getMe确认连接正常
+                if self.application and self.application.bot:
+                    try:
+                        me = await self.application.bot.get_me()
+                        logger.info(f"✅ 健康检查通过，Bot: @{me.username}")
+                    except Exception as e:
+                        logger.error(f"❌ 健康检查失败: {e}")
+                        # 健康检查失败也请求重启
+                        self.request_restart()
+                
+            except asyncio.CancelledError:
+                logger.info("健康检查任务被取消")
+                break
+            except Exception as e:
+                logger.error(f"健康检查出错: {e}")
     
     async def broadcast_tweet(self, tweet_data: Dict, username: str) -> bool:
         """向订阅了该用户的所有群聊广播推文
@@ -917,6 +1071,116 @@ class TwitterSubscriptionBot:
                 parse_mode=ParseMode.MARKDOWN
             )
     
+    def _create_application(self):
+        """创建 Application 实例"""
+        try:
+            builder = Application.builder().token(self.config.bot_token)
+
+            # 从配置构造更稳健的 HTTPXRequest，分别用于发送和获取更新
+            telegram_config = getattr(self.config, 'telegram_config', {}) if hasattr(self.config, 'telegram_config') else {}
+            proxy_url = None
+            if hasattr(self.config, 'get_proxy_url'):
+                proxy_url = self.config.get_proxy_url()
+
+            request_kwargs = {
+                'pool_timeout': telegram_config.get('pool_timeout', 120),
+                'read_timeout': telegram_config.get('read_timeout', 60),
+                'write_timeout': telegram_config.get('write_timeout', 60),
+                'connect_timeout': telegram_config.get('connect_timeout', 30),
+                'connection_pool_size': telegram_config.get('pool_size', 20),
+            }
+            if proxy_url:
+                request_kwargs['proxy'] = proxy_url
+                logger.info(f"轮询和发送将通过代理: {proxy_url}")
+
+            # 为发送和获取更新各自配置独立连接池，避免互相影响
+            send_request = HTTPXRequest(**request_kwargs)
+            updates_request = HTTPXRequest(**{**request_kwargs, 'connection_pool_size': max(4, int(request_kwargs.get('connection_pool_size', 20) / 2))})
+
+            builder.request(send_request)
+            builder.get_updates_request(updates_request)
+            
+            # 选择 Telegram API 端点（自建API或官方API）
+            base_url = self._select_bot_api_endpoint(request_kwargs)
+            if base_url:
+                builder.base_url(base_url)
+
+            self.application = builder.build()
+        except Exception as e:
+            logger.error(f"创建 Application 失败: {e}")
+            raise
+
+    def _select_bot_api_endpoint(self, request_kwargs: dict) -> Optional[str]:
+        """选择 Bot API 端点，优先使用自建API，失败则回退到官方API"""
+        telegram_api_config = getattr(self.config, 'telegram_api_config', {})
+        custom_base_url = telegram_api_config.get('custom_base_url')
+        official_base_url = telegram_api_config.get('official_base_url', 'https://api.telegram.org/bot')
+        enable_fallback = telegram_api_config.get('enable_fallback', True)
+        
+        # 如果未配置自建API，使用官方API（返回None表示使用默认）
+        if not custom_base_url:
+            logger.info("使用官方Telegram API")
+            return None
+        
+        # 如果未启用回退，直接使用自建API
+        if not enable_fallback:
+            logger.info(f"使用自建Telegram API（无回退）: {custom_base_url}")
+            return custom_base_url
+        
+        # 尝试检查自建API健康状态
+        if self._check_bot_api_health(custom_base_url, request_kwargs):
+            logger.info(f"✅ 自建Telegram API可用: {custom_base_url}")
+            return custom_base_url
+        else:
+            logger.warning(f"⚠️ 自建Telegram API不可用，回退到官方API")
+            return None  # 返回None使用默认官方API
+    
+    def _check_bot_api_health(self, base_url: str, request_kwargs: dict) -> bool:
+        """检查 Bot API 健康状态"""
+        import httpx
+        
+        # 构造健康检查URL（使用虚拟token测试连接）
+        test_url = f"{base_url}TEST_TOKEN/getMe"
+        
+        try:
+            telegram_api_config = getattr(self.config, 'telegram_api_config', {})
+            timeout = telegram_api_config.get('health_check_timeout', 5)
+            proxy = request_kwargs.get('proxy')
+            
+            # 使用 httpx 直接检查
+            with httpx.Client(proxy=proxy, timeout=timeout) as client:
+                response = client.post(test_url)
+                # 即使返回401/404，只要能连接就说明API可用
+                return response.status_code in [200, 401, 404]
+        except Exception as e:
+            logger.debug(f"自建Bot API健康检查失败: {e}")
+            return False
+    
+    async def _cleanup_application(self):
+        """停止并关闭 Application，忽略重复调用或状态异常"""
+        if not self.application:
+            return
+
+        # 停止Updater
+        if self.application.updater and self.application.updater.running:
+            try:
+                await self.application.updater.stop()
+            except Exception as e:
+                logger.warning(f"停止Updater时出错: {e}")
+
+        # 停止Application
+        if self.application.running:
+            try:
+                await self.application.stop()
+            except Exception as e:
+                logger.warning(f"停止Application时出错: {e}")
+
+        # 关闭资源
+        try:
+            await self.application.shutdown()
+        except Exception as e:
+            logger.warning(f"关闭Application时出错: {e}")
+
     def set_twitter_fetcher(self, twitter_fetcher):
         """设置Twitter fetcher实例（由BotManager调用）"""
         self._twitter_fetcher = twitter_fetcher
@@ -924,21 +1188,7 @@ class TwitterSubscriptionBot:
     def setup_handlers(self):
         """设置命令处理器"""
         if not self.application:
-            # 创建自定义的HTTPXRequest配置
-            telegram_config = getattr(self.config, 'telegram_config', {})
-            request = HTTPXRequest(
-                pool_timeout=telegram_config.get('pool_timeout', 120),
-                read_timeout=telegram_config.get('read_timeout', 60),
-                write_timeout=telegram_config.get('write_timeout', 60),
-                connect_timeout=telegram_config.get('connect_timeout', 30),
-                connection_pool_size=telegram_config.get('pool_size', 20)
-            )
-            
-            # 创建应用（暂时不使用 CF Worker，直到解决兼容性问题）
-            self.application = (Application.builder()
-                               .token(self.config.bot_token)
-                               .request(request)
-                               .build())
+            self._create_application()
         
         # 添加命令处理器
         self.application.add_handler(CommandHandler("start", self.start_command))
@@ -959,6 +1209,9 @@ class TwitterSubscriptionBot:
         self.application.add_handler(CommandHandler("list", self.list_command))
         self.application.add_handler(CommandHandler("ls", self.list_command))
         self.application.add_handler(CommandHandler("show", self.list_command))
+        
+        # 索引命令
+        self.application.add_handler(CommandHandler("index", self.index_command))
         
         # 统计命令
         self.application.add_handler(CommandHandler("stats", self.stats_command))
@@ -982,87 +1235,133 @@ class TwitterSubscriptionBot:
         logger.info("命令处理器已设置")
     
     async def run_polling(self):
-        """运行Bot轮询，带自动重连机制"""
+        """运行Bot轮询，使用 python-telegram-bot v20/21 API，增强自愈性"""
         if not self.application:
             self.setup_handlers()
-        
-        max_retries = 10  # 最大重试次数
+
+        max_retries = float('inf')  # 无限重试，保持服务可用
         retry_count = 0
         base_delay = 5  # 基础延迟秒数
-        
-        while retry_count < max_retries:
+        consecutive_errors = 0  # 连续错误计数
+
+        while True:
+            # 如果外部请求了完全停止（而非重启），跳出主循环
+            if self._stop_event and self._stop_event.is_set() and not self._restart_requested:
+                logger.info("检测到停止请求，终止轮询重试流程")
+                break
+
+            # 每次循环重置 stop 事件
+            current_stop_event = asyncio.Event()
+            self._stop_event = current_stop_event
+            self._restart_requested = False
             try:
-                logger.info(f"机器人开始轮询... (尝试 {retry_count + 1}/{max_retries})")
-                
-                # 启动应用程序
-                await self.application.initialize()
+                retry_count += 1
+                logger.info(f"机器人开始轮询... (尝试 {retry_count})")
+
+                # 启动 Application（不要重复初始化，因为已经在initialize()方法中初始化过了）
                 await self.application.start()
-                
-                # 开始轮询
+
+                # 确保未设置残留 webhook，避免与长轮询冲突
+                try:
+                    await self.application.bot.delete_webhook(drop_pending_updates=True)
+                except Exception:
+                    pass
+
+                # 对于 v20/21，优先使用内置 Updater；若不可用则报错并走重试逻辑
+                if not getattr(self.application, 'updater', None):
+                    raise RuntimeError("当前 Application 未启用 Updater，无法启动轮询")
+
+                # 配置轮询参数，增加连接稳定性
                 await self.application.updater.start_polling(
                     allowed_updates=Update.ALL_TYPES,
-                    drop_pending_updates=True
+                    drop_pending_updates=True,
+                    # 增加轮询超时和重试间隔，避免频繁重连
+                    poll_interval=2.0,  # 轮询间隔2秒（减少请求频率）
+                    timeout=60,  # 长轮询超时60秒（增加稳定性）
                 )
+
+                logger.info("✅ Bot轮询已成功启动")
+                consecutive_errors = 0  # 重置连续错误计数
                 
-                # 重置重试计数器（连接成功）
-                retry_count = 0
-                
-                try:
-                    # 保持运行状态
-                    while True:
-                        await asyncio.sleep(1)
-                except asyncio.CancelledError:
-                    logger.info("Bot轮询被取消")
+                # 启动健康检查任务
+                if not self._health_check_task or self._health_check_task.done():
+                    self._health_check_task = asyncio.create_task(self._health_check_loop())
+                    logger.info("健康检查任务已启动")
+
+                # 等待停止事件（由 stop() 或自愈重启 触发）
+                await current_stop_event.wait()
+
+                # 根据是停止还是重启，决定是否继续主循环
+                if self._restart_requested:
+                    logger.info("检测到自愈重启请求，准备重启轮询...")
+                    # 清理后继续 while 循环
+                else:
+                    logger.info("Bot轮询正常停止")
                     break
-                    
+
             except Exception as e:
-                retry_count += 1
+                consecutive_errors += 1
+                error_type = type(e).__name__
                 
-                # 清理当前连接
-                try:
-                    if self.application.updater.running:
-                        await self.application.updater.stop()
-                    await self.application.stop()
-                    await self.application.shutdown()
-                except Exception as cleanup_e:
-                    logger.warning(f"清理连接时出错: {cleanup_e}")
-                
-                # 重新创建application
-                self.application = None
-                self.setup_handlers()
-                
-                if retry_count >= max_retries:
-                    logger.error(f"达到最大重试次数 ({max_retries})，停止重连")
-                    raise e
-                
-                # 计算延迟时间（指数退避）
-                delay = min(base_delay * (2 ** (retry_count - 1)), 300)  # 最大5分钟
-                
-                logger.warning(f"连接失败: {e}")
-                logger.info(f"将在 {delay} 秒后重试... ({retry_count}/{max_retries})")
-                
+                logger.warning(f"⚠️ 轮询连接失败 [{error_type}]: {e}")
+
+                # 计算延迟时间（指数退避，但有上下限）
+                if consecutive_errors <= 3:
+                    delay = base_delay  # 前3次错误快速重试
+                else:
+                    delay = min(base_delay * (2 ** (consecutive_errors - 3)), 120)  # 最大2分钟
+                logger.info(f"将在 {delay} 秒后重试... (连续错误: {consecutive_errors})")
+
                 await asyncio.sleep(delay)
-        
+
+            finally:
+                # 无论正常停止、失败或请求重启，都进行清理、重建
+                try:
+                    await self._cleanup_application()
+                except Exception as ce:
+                    logger.warning(f"清理 Application 时出错: {ce}")
+                
+                # 重新创建application和handlers
+                try:
+                    self.application = None
+                    self._create_application()
+                    await self.application.initialize()
+                    self.setup_handlers()
+                except Exception as init_error:
+                    logger.error(f"重新初始化Application失败: {init_error}")
+
         # 最终清理
-        try:
-            if self.application:
-                if hasattr(self.application, 'updater') and self.application.updater.running:
-                    await self.application.updater.stop()
-                await self.application.stop()
-                await self.application.shutdown()
-        except Exception as e:
-            logger.warning(f"最终清理时出错: {e}")
-    
+        await self._cleanup_application()
+        self._stop_event = None
+
     async def stop(self):
-        """停止机器人"""
+        """停止机器人，使用 python-telegram-bot v20/21 API"""
         logger.info("正在停止Telegram机器人...")
-        if self.application and self.application.updater:
-            await self.application.updater.stop()
-            await self.application.stop()
-            await self.application.shutdown()
-        if self.telegram_sender.session:
+        
+        # 停止健康检查任务
+        if self._health_check_task and not self._health_check_task.done():
+            self._health_check_task.cancel()
+            try:
+                await self._health_check_task
+            except asyncio.CancelledError:
+                pass
+        
+        if not self._stop_event:
+            self._stop_event = asyncio.Event()
+        if self.application:
+            await self._cleanup_application()
+        if self._stop_event and not self._stop_event.is_set():
+            self._stop_event.set()
+        if self.telegram_sender and hasattr(self.telegram_sender, 'session') and self.telegram_sender.session:
             await self.telegram_sender.session.close()
         logger.info("Telegram机器人已停止")
+
+    def request_restart(self):
+        """请求自愈重启：由健康检查调用，促使轮询任务重启"""
+        # 仅设置标志并触发停止事件，由主循环决定是否重启
+        self._restart_requested = True
+        if self._stop_event and not self._stop_event.is_set():
+            self._stop_event.set()
 
 
 # 错误处理装饰器

@@ -303,6 +303,22 @@ class BotConfig:
     def log_file(self) -> Optional[str]:
         return self.config.get('log_file')
     
+    @property
+    def proxy_config(self) -> Dict[str, Any]:
+        """Get proxy configuration"""
+        proxy = self.config.get('proxy')
+        if isinstance(proxy, dict):
+            return proxy
+        return {}
+    
+    def get_proxy_url(self) -> Optional[str]:
+        """返回代理URL，如果未配置则为None"""
+        proxy = self.proxy_config
+        url = proxy.get('url') if proxy else None
+        if url:
+            return str(url)
+        return None
+    
     # 爬虫配置属性
     @property
     def scraper_config(self) -> Dict:
@@ -363,6 +379,10 @@ class BotConfig:
         # 设置第三方库日志级别
         logging.getLogger('telegram').setLevel(logging.WARNING)
         logging.getLogger('httpx').setLevel(logging.WARNING)
+        logging.getLogger('httpcore').setLevel(logging.WARNING)
+        logging.getLogger('httpcore.http11').setLevel(logging.WARNING)
+        logging.getLogger('httpcore.connection').setLevel(logging.WARNING)
+        logging.getLogger('httpcore.proxy').setLevel(logging.WARNING)
         logging.getLogger('aiohttp').setLevel(logging.WARNING)
         logging.getLogger('urllib3').setLevel(logging.WARNING)
     

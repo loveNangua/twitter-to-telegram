@@ -82,10 +82,19 @@ class UserTweetState:
         
         self.update_timestamp(timestamp)
         
-        # 添加内容ID到滑动窗口
-        tweet_id = tweet.get('id', '')
-        if tweet_id:
-            self.add_content_id(str(tweet_id))
+        # 添加内容ID到滑动窗口（使用与去重相同的逻辑）
+        # 如果是转推，使用原推文的ID
+        if 'retweetedStatus' in tweet and tweet['retweetedStatus'].get('id'):
+            content_id = str(tweet['retweetedStatus']['id'])
+        # 如果是引用推文，使用原推文ID
+        elif 'quotedStatus' in tweet and tweet['quotedStatus'].get('id'):
+            content_id = f"qt_{tweet['quotedStatus']['id']}"
+        # 使用推文自身的ID
+        else:
+            content_id = tweet.get('id', '')
+        
+        if content_id:
+            self.add_content_id(str(content_id))
         
         # 更新最后更新时间
         self.last_updated = datetime.now().isoformat()
@@ -324,8 +333,8 @@ class TwitterFetcher:
     
     def __init__(self, config: BotConfig):
         self.config = config
-        # 使用配置初始化CFScraper（如果支持配置的话）
-        self.scraper = CFScraper()
+        # 使用配置初始化CFScraper，使其共享浏览器和插件配置
+        self.scraper = CFScraper(config=config)
         self.cache = TweetCache(
             cache_file=config.tweet_cache_file,
             max_users=config.max_cache_users
@@ -401,20 +410,82 @@ class TwitterFetcher:
             return []
     
     def _parse_tweets(self, json_data: Dict, username: str) -> List[Dict]:
-        """解析推文数据"""
+        """解析推文数据（包括conversation中的推文）"""
         tweets = []
+        seen_ids = set()  # 用于去重的推文ID集合
         
         try:
             # 根据CFScraper返回的数据结构解析
             if isinstance(json_data, dict):
                 if 'data' in json_data and isinstance(json_data['data'], list):
-                    tweets = json_data['data']
+                    # 解析主推文列表
+                    for item in json_data['data']:
+                        tweet_id = item.get('id')
+                        if tweet_id and tweet_id not in seen_ids:
+                            tweets.append(item)
+                            seen_ids.add(tweet_id)
+                        elif not tweet_id:
+                            # 如果推文没有ID，仍然添加（虽然不常见）
+                            tweets.append(item)
+                        
+                        # 解析conversation字段中的推文（回复链）
+                        if isinstance(item, dict) and 'conversation' in item:
+                            conversation_tweets = item.get('conversation', [])
+                            if isinstance(conversation_tweets, list):
+                                # 分离用户自己的回复和其他人的回复
+                                self_replies = []  # 用户自己的回复（将合并到主推文）
+                                other_conv_tweets = []  # 其他人的回复（作为独立推文）
+                                
+                                for conv_tweet in conversation_tweets:
+                                    conv_id = conv_tweet.get('id')
+                                    # 检查是否已经见过这条推文
+                                    if conv_id and conv_id in seen_ids:
+                                        continue
+                                    
+                                    # 获取conversation中推文的作者
+                                    conv_author = conv_tweet.get('user', {}).get('screenName', '').lower()
+                                    
+                                    # 判断是否是用户自己的回复
+                                    if conv_author == username.lower():
+                                        # 用户自己的回复，添加到self_replies
+                                        if conv_id:
+                                            self_replies.append(conv_tweet)
+                                            seen_ids.add(conv_id)
+                                    else:
+                                        # 其他人的回复，作为独立推文处理
+                                        if conv_id:
+                                            conv_tweet['_from_conversation'] = True
+                                            other_conv_tweets.append(conv_tweet)
+                                            seen_ids.add(conv_id)
+                                        elif not conv_id:
+                                            conv_tweet['_from_conversation'] = True
+                                            other_conv_tweets.append(conv_tweet)
+                                
+                                # 将用户自己的回复合并到主推文
+                                if self_replies:
+                                    item['_self_replies'] = self_replies
+                                    logger.debug(f"@{username}: 推文 {tweet_id} 合并了 {len(self_replies)} 条自己的回复")
+                                
+                                # 将其他人的回复作为独立推文添加
+                                tweets.extend(other_conv_tweets)
                 elif isinstance(json_data, list):
-                    tweets = json_data
+                    for item in json_data:
+                        tweet_id = item.get('id') if isinstance(item, dict) else None
+                        if tweet_id and tweet_id not in seen_ids:
+                            tweets.append(item)
+                            seen_ids.add(tweet_id)
+                        elif not tweet_id:
+                            tweets.append(item)
                 else:
                     tweets = [json_data]
             elif isinstance(json_data, list):
-                tweets = json_data
+                for item in json_data:
+                    tweet_id = item.get('id') if isinstance(item, dict) else None
+                    if tweet_id and tweet_id not in seen_ids:
+                        tweets.append(item)
+                        seen_ids.add(tweet_id)
+                    elif not tweet_id:
+                        tweets.append(item)
             
             # 为每条推文添加用户名信息（如果缺失）
             for tweet in tweets:
@@ -423,6 +494,12 @@ class TwitterFetcher:
                         tweet['user'] = {}
                     tweet['user']['screenName'] = username
             
+            # 统计conversation推文数量
+            total_conv = sum(1 for t in tweets if t.get('_from_conversation', False))
+            if total_conv > 0:
+                logger.debug(f"@{username}: 解析了 {len(tweets)} 条推文（其中 {total_conv} 条来自conversation，已去重）")
+            else:
+                logger.debug(f"@{username}: 解析了 {len(tweets)} 条推文（已去重）")
             return tweets
             
         except Exception as e:
@@ -463,32 +540,58 @@ class TwitterFetcher:
             if get_all_for_new_user:
                 logger.debug(f"@{username}: 新用户跳过时间戳过滤，获取全部推文")
             else:
-                logger.debug(f"@{username}: 跳过时间戳过滤")
+                logger.debug(f"@{username}: 禁用时间戳过滤")
         
         # 步骤3: 媒体过滤 - 只保留包含图片或视频的推文
+        # conversation中的推文只保留大于30秒的视频
         if filter_config.get('media_only', True):
             media_filtered_tweets = []
             for tweet in timestamp_filtered_tweets:
-                has_media = self._has_media(tweet)
-                if has_media:
-                    media_filtered_tweets.append(tweet)
+                is_from_conv = tweet.get('_from_conversation', False)
+                
+                if is_from_conv:
+                    # conversation推文：只保留大于30秒的视频
+                    if self._has_long_video(tweet, min_duration=30):
+                        media_filtered_tweets.append(tweet)
+                    # 不再输出conversation过滤的详细日志
                 else:
-                    # 记录没有媒体的推文用于调试
-                    tweet_text = tweet.get('text', tweet.get('content', ''))[:50]
-                    logger.debug(f"@{username}: 过滤掉无媒体推文: {tweet_text}...")
-            logger.info(f"@{username}: 媒体过滤后剩余 {len(media_filtered_tweets)} 条推文")
+                    # 主推文：保留所有有媒体的推文
+                    has_media = self._has_media(tweet)
+                    if has_media:
+                        media_filtered_tweets.append(tweet)
+                    # 不再输出无媒体推文的详细日志
+            # 统计过滤情况
+            filtered_main = sum(1 for t in media_filtered_tweets if not t.get('_from_conversation', False))
+            filtered_conv = sum(1 for t in media_filtered_tweets if t.get('_from_conversation', False))
+            if filtered_conv > 0:
+                logger.info(f"@{username}: 媒体过滤后剩余 {len(media_filtered_tweets)} 条（主: {filtered_main}, conv: {filtered_conv}）")
+            else:
+                logger.info(f"@{username}: 媒体过滤后剩余 {len(media_filtered_tweets)} 条推文")
         else:
             media_filtered_tweets = timestamp_filtered_tweets
-            logger.debug(f"@{username}: 跳过媒体过滤")
+            logger.debug(f"@{username}: 禁用媒体过滤")
         
         # 步骤4: 内容去重 - 基于滑动窗口（新用户也参与去重，避免原推与转推重复）
         if filter_config.get('enable_content_deduplication', True):
             deduplicated_tweets = []
             for tweet in media_filtered_tweets:
                 content_id = self._extract_content_id(tweet)
+                tweet_id = tweet.get('id', 'unknown')
                 if not user_state.has_seen_content(content_id):
                     deduplicated_tweets.append(tweet)
                     user_state.add_content_id(content_id)
+                    logger.debug(f"@{username}: 推文 {tweet_id} (内容ID: {content_id}) 通过去重")
+                else:
+                    is_retweet = 'retweetedStatus' in tweet
+                    is_quote = 'quotedStatus' in tweet
+                    retweet_info = ""
+                    if is_retweet:
+                        original_id = tweet.get('retweetedStatus', {}).get('id', 'unknown')
+                        retweet_info = f", 转推原推ID: {original_id}"
+                    elif is_quote:
+                        quote_id = tweet.get('quotedStatus', {}).get('id', 'unknown')
+                        retweet_info = f", 引用推文ID: {quote_id}"
+                    logger.debug(f"@{username}: 推文 {tweet_id} (内容ID: {content_id}) 被去重过滤{retweet_info}")
             logger.debug(f"@{username}: 去重后剩余 {len(deduplicated_tweets)} 条推文")
         else:
             deduplicated_tweets = media_filtered_tweets
@@ -501,7 +604,9 @@ class TwitterFetcher:
         # 步骤5: 应用其他内容过滤规则
         content_filtered_tweets = self._apply_content_filters(deduplicated_tweets)
         
-        logger.debug(f"@{username}: 内容过滤后剩余 {len(content_filtered_tweets)} 条推文")
+        if len(content_filtered_tweets) != len(deduplicated_tweets):
+            logger.debug(f"@{username}: 内容过滤后剩余 {len(content_filtered_tweets)} 条推文")
+        # 如果数量没变化就不输出日志
         
         # 步骤6: 更新用户状态
         if content_filtered_tweets:
@@ -519,6 +624,12 @@ class TwitterFetcher:
         
         # 步骤7: 排序输出 - 按createdAt时间戳升序排列
         content_filtered_tweets.sort(key=lambda t: self._extract_timestamp(t))
+        
+        # 最终结果日志
+        if content_filtered_tweets:
+            logger.info(f"@{username}: 最终获得 {len(content_filtered_tweets)} 条新推文")
+        else:
+            logger.debug(f"@{username}: 没有新推文（已被过滤或全部是旧推文）")
         
         return content_filtered_tweets
     
@@ -563,21 +674,56 @@ class TwitterFetcher:
             for media in media_entities:
                 media_type = media.get('type', '').lower()
                 if media_type in ['photo', 'video', 'animated_gif']:
-                    logger.debug(f"找到媒体类型: {media_type}")
                     return True
         
         # 检查其他可能的媒体字段
         if tweet.get('photos') or tweet.get('videos') or tweet.get('media'):
-            logger.debug(f"找到其他媒体字段: photos={bool(tweet.get('photos'))}, videos={bool(tweet.get('videos'))}, media={bool(tweet.get('media'))}")
             return True
         
         # 检查转推的媒体
         if 'retweetedStatus' in tweet:
             return self._has_media(tweet['retweetedStatus'])
         
-        # 调试：输出推文的主要字段
-        tweet_text = tweet.get('text', tweet.get('content', ''))[:30]
-        logger.debug(f"推文无媒体: {tweet_text}... | 字段: {list(tweet.keys())}")
+        # 没有媒体
+        return False
+    
+    def _has_long_video(self, tweet: Dict, min_duration: int = 30) -> bool:
+        """检查推文是否包含大于指定时长的视频（秒）"""
+        # 检查mediaEntities字段
+        media_entities = tweet.get('mediaEntities', [])
+        if media_entities:
+            for media in media_entities:
+                media_type = media.get('type', '').lower()
+                # 只检查视频，排除photo和animated_gif
+                if media_type == 'video':
+                    # 尝试获取视频时长
+                    duration = media.get('duration', 0)
+                    # duration可能是毫秒，需要转换为秒
+                    if duration > 1000:  # 假设大于1000的是毫秒
+                        duration_seconds = duration / 1000
+                    else:
+                        duration_seconds = duration
+                    
+                    if duration_seconds >= min_duration:
+                        return True
+        
+        # 检查videos字段
+        videos = tweet.get('videos', [])
+        if videos:
+            for video in videos:
+                duration = video.get('duration', 0)
+                if duration > 1000:
+                    duration_seconds = duration / 1000
+                else:
+                    duration_seconds = duration
+                
+                if duration_seconds >= min_duration:
+                    return True
+        
+        # 检查转推的视频
+        if 'retweetedStatus' in tweet:
+            return self._has_long_video(tweet['retweetedStatus'], min_duration)
+        
         return False
     
     def _extract_content_id(self, tweet: Dict) -> str:
@@ -625,9 +771,44 @@ class TwitterFetcher:
                 if age_hours > max_age_hours:
                     continue
             
+            # 检查关键词黑名单
+            blocked_keywords = filter_config.get('blocked_keywords', [])
+            if blocked_keywords and self._contains_blocked_keyword(tweet, blocked_keywords):
+                tweet_id = tweet.get('id', 'unknown')
+                logger.debug(f"推文 {tweet_id} 包含黑名单关键词，已过滤")
+                continue
+            
             filtered_tweets.append(tweet)
         
         return filtered_tweets
+    
+    def _contains_blocked_keyword(self, tweet: Dict, blocked_keywords: List[str]) -> bool:
+        """检查推文是否包含黑名单关键词"""
+        # 获取推文文本（处理转推情况）
+        if 'retweetedStatus' in tweet:
+            content = tweet['retweetedStatus'].get('text', '')
+        else:
+            content = tweet.get('text', '')
+        
+        # 合并用户自己的回复文本（如果有）
+        self_replies = tweet.get('_self_replies', [])
+        if self_replies:
+            for reply in self_replies:
+                reply_text = reply.get('text', '')
+                if reply_text:
+                    content += ' ' + reply_text
+        
+        # 转换为小写进行不区分大小写的匹配
+        content_lower = content.lower()
+        
+        # 检查每个黑名单关键词
+        for keyword in blocked_keywords:
+            keyword_lower = keyword.lower()
+            if keyword_lower in content_lower:
+                logger.info(f"发现黑名单关键词: '{keyword}' 在推文中")
+                return True
+        
+        return False
     
     async def batch_fetch_users(self, usernames: List[str], new_users: List[str] = None) -> Dict[str, List[Dict]]:
         """
@@ -700,6 +881,7 @@ class TweetScheduler:
         self.config = config
         self.running = False
         self.current_task = None
+        self._sleep_task = None
         # 可调度的批处理间隔（秒），默认读取配置
         self.batch_interval_seconds = max(30, int(self.config.check_interval or 3600))
         # 记忆上次检查时间，用于支持动态调整间隔
@@ -775,27 +957,38 @@ class TweetScheduler:
         try:
             while self.running:
                 current_time = datetime.now().timestamp()
-                
-                # 定期进行用户检查（包括待处理用户和常规用户）
-                if current_time - (self._last_check or 0) >= self._next_interval:
+                interval = self._next_interval or self.batch_interval_seconds
+                last_check = self._last_check or 0
+                elapsed = current_time - last_check
+
+                if elapsed >= interval:
                     await self.check_hourly_users()
-                    self._last_check = current_time
-                    
-                    # 计算下次轮询间隔
+                    self._last_check = datetime.now().timestamp()
+
                     self._next_interval = self._calculate_dynamic_interval()
                     next_interval_str = self._format_interval(self._next_interval)
-                    
+
                     dynamic_config = self.config.config.get('dynamic_polling', {})
                     if dynamic_config.get('enabled', False):
                         logger.info(f"下次轮询间隔: {next_interval_str}")
-                
-                # 短暂等待后继续循环
-                await asyncio.sleep(60)  # 每分钟检查一次时间
+                    continue
+
+                remaining = max(1, int(interval - elapsed))
+
+                try:
+                    self._sleep_task = asyncio.create_task(asyncio.sleep(remaining))
+                    await self._sleep_task
+                except asyncio.CancelledError:
+                    break
+                finally:
+                    self._sleep_task = None
                     
         except Exception as e:
             logger.error(f"调度器发生错误: {e}")
         finally:
             self.running = False
+            if self._sleep_task and not self._sleep_task.done():
+                self._sleep_task.cancel()
             logger.info("推文调度器已停止")
     
     async def stop(self):
@@ -812,6 +1005,15 @@ class TweetScheduler:
                 await asyncio.wait_for(self.current_task, timeout=30)
             except asyncio.TimeoutError:
                 logger.warning("等待当前任务完成超时")
+
+        if self._sleep_task and not self._sleep_task.done():
+            self._sleep_task.cancel()
+            try:
+                await self._sleep_task
+            except asyncio.CancelledError:
+                pass
+            finally:
+                self._sleep_task = None
     
     async def check_hourly_users(self):
         """定时检查用户更新 - 统一处理待处理用户和常规用户"""
@@ -1007,8 +1209,17 @@ class TweetScheduler:
                 for tweet in successfully_sent_tweets:
                     user_state.update_with_tweet(tweet)
                 
-                # 保存缓存（SQLite会自动保存，JSON需要手动保存）
-                if not self.twitter_fetcher.cache.use_sqlite:
+                # 保存缓存
+                if self.twitter_fetcher.cache.use_sqlite:
+                    # SQLite 后端：需要手动持久化
+                    cur = self.twitter_fetcher.cache.conn.cursor()
+                    cur.execute(
+                        "INSERT OR REPLACE INTO tweet_state(username, last_timestamp, sliding_window, sliding_window_size, last_updated) VALUES (?, ?, ?, ?, ?)",
+                        (username.lower(), user_state.last_timestamp, json.dumps(user_state.sliding_window), user_state.sliding_window_size, user_state.last_updated)
+                    )
+                    self.twitter_fetcher.cache.conn.commit()
+                else:
+                    # JSON 后端：手动保存
                     self.twitter_fetcher.cache.save_cache()
             else:
                 logger.warning(f"@{username}: 所有推文发送失败，不更新缓存")
@@ -1061,37 +1272,57 @@ class TweetScheduler:
     def set_batch_interval(self, seconds: int):
         """设置批处理间隔（秒）"""
         seconds = max(30, int(seconds))
-        
-        # 检查是否启用了动态轮询
-        dynamic_config = self.config.config.get('dynamic_polling', {})
-        
+        previous_interval = self.config.check_interval
+        dynamic_config = self.config.config.get('dynamic_polling', {}) or {}
+
+        updates_made = False
+        dynamic_changed = False
+
+        if previous_interval != seconds:
+            self.config.set('check_interval', seconds)
+            updates_made = True
+
+        # 始终更新基础间隔缓存，便于 fallback 使用
+        self.batch_interval_seconds = seconds
+
         if dynamic_config.get('enabled', False):
-            # 如果启用了动态轮询，更新基础间隔
-            dynamic_config['base_interval'] = seconds
-            
-            # 自动调整最小和最大间隔（如果没有手动设置）
-            variation_percent = dynamic_config.get('variation_percent', 30)
-            if 'min_interval' not in dynamic_config or dynamic_config['min_interval'] == self.config.check_interval // 2:
-                dynamic_config['min_interval'] = max(30, seconds // 2)
-            if 'max_interval' not in dynamic_config or dynamic_config['max_interval'] == self.config.check_interval * 2:
-                dynamic_config['max_interval'] = seconds * 2
-            
-            # 保存配置到内存
+            if dynamic_config.get('base_interval') != seconds:
+                dynamic_config['base_interval'] = seconds
+                dynamic_changed = True
+
+            prev_default_min = max(30, previous_interval // 2)
+            prev_default_max = previous_interval * 2
+            new_min = max(30, seconds // 2)
+            new_max = seconds * 2
+
+            current_min = dynamic_config.get('min_interval')
+            if current_min is None or current_min == prev_default_min:
+                if current_min != new_min:
+                    dynamic_config['min_interval'] = new_min
+                    dynamic_changed = True
+
+            current_max = dynamic_config.get('max_interval')
+            if current_max is None or current_max == prev_default_max:
+                if current_max != new_max:
+                    dynamic_config['max_interval'] = new_max
+                    dynamic_changed = True
+
             self.config.config['dynamic_polling'] = dynamic_config
-            
-            # 重新计算下次轮询间隔
+
             self._next_interval = self._calculate_dynamic_interval()
             next_interval_str = self._format_interval(self._next_interval)
-            
-            # 重置最后检查时间，避免立即触发下次轮询
+
             self._last_check = datetime.now().timestamp()
-            
+
             interval_str = self._format_interval(seconds)
             logger.info(f"已更新动态轮询基础间隔为 {interval_str}（下次轮询间隔: {next_interval_str}）")
         else:
-            # 传统固定间隔模式
-            self.batch_interval_seconds = seconds
-            # 重置最后检查时间，避免立即触发下次轮询
             self._last_check = datetime.now().timestamp()
             interval_str = self._format_interval(self.batch_interval_seconds)
             logger.info(f"已更新调度器间隔为 {interval_str}（下次轮询间隔: {interval_str}）")
+
+        if updates_made or dynamic_changed:
+            try:
+                self.config.save_config()
+            except Exception as e:
+                logger.warning(f"保存配置失败: {e}")

@@ -17,15 +17,7 @@ from pathlib import Path
 
 from bot_config import BotConfig
 from subscription_manager import SubscriptionManager
-# 根据配置选择使用的Bot实现
-try:
-    # 优先尝试使用CF Worker版本
-    from telegram_bot_cf_full import TwitterSubscriptionBotCF as TwitterSubscriptionBot
-    USE_CF_WORKER = True
-except ImportError:
-    # 如果没有CF版本，使用原版
-    from telegram_bot import TwitterSubscriptionBot
-    USE_CF_WORKER = False
+from telegram_bot import TwitterSubscriptionBot
 from twitter_fetcher import TwitterFetcher, TweetScheduler
 from telegram_sender import TelegramSender
 
@@ -41,7 +33,6 @@ class BotManager:
         self.scheduler = None
         self.twitter_fetcher = None
         self.running = False
-        self.bot_task = None
         self.scheduler_task = None
         
         # 设置日志
@@ -63,11 +54,7 @@ class BotManager:
             # 创建组件
             logger.info("正在初始化组件...")
             
-            # 创建Bot
-            if USE_CF_WORKER:
-                logger.info("使用 CF Worker 代理版本")
-            else:
-                logger.info("使用标准版本")
+            # 创建Bot（仅使用 python-telegram-bot 实现）
             self.bot = TwitterSubscriptionBot(self.config)
             await self.bot.initialize()
             if hasattr(self.bot, 'setup_handlers'):
@@ -107,8 +94,7 @@ class BotManager:
             logger.info("正在启动Bot服务...")
             self.running = True
             
-            # 创建任务
-            self.bot_task = asyncio.create_task(self.bot.run_polling())
+            # 启动调度器任务
             self.scheduler_task = asyncio.create_task(self.scheduler.start())
             
             # 设置信号处理
@@ -118,58 +104,14 @@ class BotManager:
             logger.info(f"📊 配置文件: {self.config.config_file}")
             logger.info(f"🔄 检查间隔: {self.config.check_interval}秒")
             
-            # 监控任务运行状态，支持自动重启
-            while self.running:
-                try:
-                    # 等待任务完成（或被中断）
-                    done, pending = await asyncio.wait(
-                        [self.bot_task, self.scheduler_task],
-                        return_when=asyncio.FIRST_COMPLETED,
-                        timeout=60  # 每60秒检查一次状态
-                    )
-                    
-                    # 检查完成的任务
-                    for task in done:
-                        if task.exception():
-                            exc = task.exception()
-                            logger.error(f"任务异常: {exc}")
-                            
-                            # 如果是Bot任务异常，尝试重启
-                            if task == self.bot_task:
-                                logger.info("Bot任务异常，准备重启...")
-                                # 取消调度器任务
-                                if self.scheduler_task and not self.scheduler_task.done():
-                                    self.scheduler_task.cancel()
-                                    try:
-                                        await self.scheduler_task
-                                    except asyncio.CancelledError:
-                                        pass
-                                
-                                # 重新创建任务
-                                await asyncio.sleep(5)  # 等待5秒
-                                if self.running:
-                                    logger.info("重启Bot和调度器...")
-                                    self.bot_task = asyncio.create_task(self.bot.run_polling())
-                                    self.scheduler_task = asyncio.create_task(self.scheduler.start())
-                            
-                            # 如果是调度器任务异常，重启调度器
-                            elif task == self.scheduler_task:
-                                logger.info("调度器任务异常，准备重启...")
-                                await asyncio.sleep(5)
-                                if self.running:
-                                    logger.info("重启调度器...")
-                                    self.scheduler_task = asyncio.create_task(self.scheduler.start())
-                    
-                    # 如果没有任务完成（超时），继续监控
-                    if not done:
-                        continue
-                        
-                except asyncio.CancelledError:
-                    logger.info("监控任务被取消")
-                    break
-                except Exception as e:
-                    logger.error(f"监控过程中发生错误: {e}")
-                    await asyncio.sleep(10)  # 等待10秒后继续监控
+            # 启动Bot轮询（这是一个阻塞调用）
+            try:
+                await self.bot.run_polling()
+            except asyncio.CancelledError:
+                logger.info("Bot轮询被取消")
+            except Exception as e:
+                logger.error(f"Bot运行异常: {e}")
+                raise
             
         except KeyboardInterrupt:
             logger.info("收到中断信号")
@@ -188,14 +130,7 @@ class BotManager:
         self.running = False
         
         try:
-            # 取消任务
-            if self.bot_task and not self.bot_task.done():
-                self.bot_task.cancel()
-                try:
-                    await self.bot_task
-                except asyncio.CancelledError:
-                    pass
-            
+            # 取消调度器任务
             if self.scheduler_task and not self.scheduler_task.done():
                 self.scheduler_task.cancel()
                 try:
@@ -209,6 +144,14 @@ class BotManager:
             
             if self.bot:
                 await self.bot.stop()
+            
+            # 关闭浏览器
+            try:
+                from CFScraper import CFScraper
+                CFScraper.shutdown()
+                logger.info("浏览器已关闭")
+            except Exception as e:
+                logger.warning(f"关闭浏览器时出错: {e}")
             
             logger.info("Bot已安全停止")
             
