@@ -966,10 +966,12 @@ class TelegramSender:
             return False
 
         logger.info("📥 提交媒体处理任务: %s", video_url)
+        enable_compression = not self.config.use_local_bot_api
         result = await self.media_manager.submit(
             video_url=video_url,
             thumbnail_url=thumbnail_url,
             max_video_size=self.MAX_VIDEO_SIZE,
+            enable_compression=enable_compression,
         )
 
         if not result.success or not result.data:

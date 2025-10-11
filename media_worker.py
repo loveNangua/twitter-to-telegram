@@ -15,6 +15,7 @@ class MediaJob:
     video_url: str
     thumbnail_url: Optional[str]
     max_video_size: int
+    enable_compression: bool
     future: asyncio.Future
 
 
@@ -54,12 +55,24 @@ class MediaProcessingManager:
         self._started = False
         logger.info("媒体处理后台任务已停止")
 
-    async def submit(self, video_url: str, thumbnail_url: Optional[str], max_video_size: int) -> MediaResult:
+    async def submit(
+        self,
+        video_url: str,
+        thumbnail_url: Optional[str],
+        max_video_size: int,
+        enable_compression: bool,
+    ) -> MediaResult:
         if not self._started:
             await self.start()
         loop = asyncio.get_running_loop()
         future: asyncio.Future = loop.create_future()
-        job = MediaJob(video_url=video_url, thumbnail_url=thumbnail_url, max_video_size=max_video_size, future=future)
+        job = MediaJob(
+            video_url=video_url,
+            thumbnail_url=thumbnail_url,
+            max_video_size=max_video_size,
+            enable_compression=enable_compression,
+            future=future
+        )
         await self._queue.put(job)
         return await future
 
@@ -75,6 +88,7 @@ class MediaProcessingManager:
                     job.video_url,
                     job.thumbnail_url,
                     job.max_video_size,
+                    enable_compression=job.enable_compression,
                 )
                 if not job.future.cancelled():
                     job.future.set_result(MediaResult(success=True, data=prepared))
@@ -84,4 +98,3 @@ class MediaProcessingManager:
                     job.future.set_result(MediaResult(success=False, error=str(exc)))
             finally:
                 self._queue.task_done()
-

@@ -265,6 +265,7 @@ class SmartMediaDownloader:
         video_url: str,
         thumbnail_url: Optional[str],
         max_video_size: int,
+        enable_compression: bool = True,
     ) -> PreparedVideo:
         """下载并处理视频，使其满足Telegram发送要求"""
 
@@ -303,7 +304,7 @@ class SmartMediaDownloader:
         send_as_document = False
 
         # 步骤5: 判断是否需要压缩
-        if file_size > max_video_size and self.ffmpeg_available:
+        if enable_compression and file_size > max_video_size and self.ffmpeg_available:
             compressed_path = await self.compress_video_to_limit(
                 video_path,
                 max_video_size,
