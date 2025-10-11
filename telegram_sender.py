@@ -13,6 +13,7 @@ from telegram.constants import ParseMode
 from telegram.error import TelegramError, BadRequest, TimedOut, NetworkError, RetryAfter
 import httpx
 from telegram.request import HTTPXRequest
+from smart_media_downloader import SmartMediaDownloader, VideoInfo
 
 logger = logging.getLogger(__name__)
 
@@ -22,17 +23,19 @@ class TelegramSender:
     
     def __init__(self, config):
         self.config = config
-        
+
         # 创建自定义的HTTP请求配置
         telegram_config = getattr(config, 'telegram_config', {})
-        
-        # 获取代理配置
+
+        # 获取代理配置 - 但自建Bot API不使用代理
         proxy_url = None
-        if hasattr(config, 'get_proxy_url'):
-            proxy_url = config.get_proxy_url()
-        if not proxy_url:
-            proxy_url = self.auto_detect_proxy()
-        
+        if not config.use_local_bot_api:
+            # 只有使用官方API时才使用代理
+            if hasattr(config, 'get_proxy_url'):
+                proxy_url = config.get_proxy_url()
+            if not proxy_url:
+                proxy_url = self.auto_detect_proxy()
+
         request_kwargs = {
             'pool_timeout': telegram_config.get('pool_timeout', 120),
             'read_timeout': telegram_config.get('read_timeout', 60),
@@ -40,31 +43,59 @@ class TelegramSender:
             'connect_timeout': telegram_config.get('connect_timeout', 30),
             'connection_pool_size': telegram_config.get('pool_size', 20)
         }
-        
+
         if proxy_url:
             request_kwargs['proxy'] = proxy_url
             logger.info(f"通过代理访问 Telegram API: {proxy_url}")
-        
+        elif config.use_local_bot_api:
+            logger.info(f"自建Bot API不使用代理，直接连接")
+
         request = HTTPXRequest(**request_kwargs)
-        
-        # 创建 Bot 实例（暂时不使用 CF Worker）
-        self.bot = Bot(token=config.bot_token, request=request)
+
+        # 创建 Bot 实例
+        # 如果使用自建Bot API，修改base_url
+        if config.use_local_bot_api:
+            # 确保 base_url 末尾包含 /bot，避免拼接 token 时路径错误
+            base_url = (config.local_bot_api_url or "").rstrip("/")
+            if not base_url:
+                raise ValueError("use_local_bot_api 为 True 但 local_bot_api_url 未配置")
+            if not base_url.endswith("/bot"):
+                base_url = f"{base_url}/bot"
+                logger.warning(
+                    "local_bot_api_url 未包含 '/bot'，已自动补全: %s",
+                    base_url,
+                )
+
+            self.bot = Bot(token=config.bot_token, base_url=base_url, request=request)
+            logger.info(f"✅ 使用自建Bot API: {base_url}")
+        else:
+            self.bot = Bot(token=config.bot_token, request=request)
+            logger.info("📡 使用官方Telegram API")
+
         self.session = None
-        
+
         # 从配置获取文件大小限制（字节）
         self.MAX_PHOTO_SIZE = config.max_photo_size_mb * 1024 * 1024
         self.MAX_VIDEO_SIZE = config.max_video_size_mb * 1024 * 1024
         self.MAX_ANIMATION_SIZE = config.max_animation_size_mb * 1024 * 1024
-        
+
         # 从配置获取媒体组限制
         self.MAX_MEDIA_GROUP_SIZE = config.max_media_group_size
-        
+
         # 重试配置
         self.retry_attempts = config.retry_attempts
         self.retry_delay = config.retry_delay
         # 统一限速改为按 chat 控制，默认 1.0s
         self.chat_rate_limit_sec = getattr(config, 'chat_rate_limit_sec', 1.0)
         self._last_sent_at = {}
+
+        # 初始化智能下载器
+        if config.enable_smart_download:
+            self.downloader = SmartMediaDownloader(config, temp_dir=config.video_download_dir)
+            logger.info("✅ 智能视频下载已启用")
+        else:
+            self.downloader = None
+            logger.info("⚠️ 智能视频下载未启用")
     
 
     def auto_detect_proxy(self):
@@ -544,6 +575,34 @@ class TelegramSender:
                         logger.error(f"文档发送失败: {e}")
                 
                 elif media['type'] == 'video':
+                    smart_download_required = media.get('requires_download', False)
+
+                    if smart_download_required:
+                        logger.info("视频标记为智能下载模式，先尝试下载并发送")
+
+                        if self.downloader:
+                            try:
+                                success = await self._send_video_with_smart_download(
+                                    chat_id,
+                                    media['url'],
+                                    escaped_caption,
+                                    media.get('thumbnail')
+                                )
+                                if success:
+                                    message_sent = True
+                                    continue
+                                logger.warning("智能下载未成功发送，将尝试回退方案")
+                            except Exception as download_error:
+                                logger.error(f"智能下载失败: {download_error}")
+                        else:
+                            logger.warning("视频需要智能下载，但下载器未启用，将使用回退方案")
+
+                        fallback_reason = media.get('fallback_reason') or '视频过大'
+                        logger.warning(f"降级为链接模式: {fallback_reason}")
+                        if await self._send_video_link_fallback(chat_id, media, escaped_caption):
+                            message_sent = True
+                        continue
+
                     try:
                         await self._retry_on_network_error(
                             self.bot.send_video,
@@ -554,37 +613,23 @@ class TelegramSender:
                         )
                         message_sent = True
                     except Exception as e:
-                        logger.warning(f"视频直传失败，降级为链接: {e}")
-                        # 失败时输出"观看视频"按钮；若有缩略图则一起发送
-                        try:
-                            btn = self._create_video_buttons([
-                                {
-                                    'url': media['url'],
-                                    'duration_ms': media.get('duration_ms', 0)
-                                }
-                            ])
-                            thumbnail = media.get('thumbnail')
-                            if thumbnail:
-                                await self._retry_on_network_error(
-                                    self.bot.send_photo,
-                                    chat_id=chat_id,
-                                    photo=thumbnail,
-                                    caption=escaped_caption or html.escape("📺 观看视频"),
-                                    parse_mode=ParseMode.HTML,
-                                    reply_markup=btn
+                        logger.warning(f"视频直传失败: {e}")
+
+                        if self.downloader:
+                            try:
+                                success = await self._send_video_with_smart_download(
+                                    chat_id, media['url'], escaped_caption, media.get('thumbnail')
                                 )
-                            else:
-                                await self._retry_on_network_error(
-                                    self.bot.send_message,
-                                    chat_id=chat_id,
-                                    text=escaped_caption or html.escape("📺 观看视频"),
-                                    reply_markup=btn,
-                                    parse_mode=ParseMode.HTML,
-                                    disable_web_page_preview=True
-                                )
+                                if success:
+                                    message_sent = True
+                                    continue
+                            except Exception as download_error:
+                                logger.error(f"智能下载失败: {download_error}")
+
+                        fallback_reason = media.get('fallback_reason') or '视频直传失败'
+                        logger.warning(f"降级为链接模式: {fallback_reason}")
+                        if await self._send_video_link_fallback(chat_id, media, escaped_caption):
                             message_sent = True
-                        except Exception as e2:
-                            logger.error(f"降级链接发送失败: {e2}")
                 
                 elif media['type'] == 'animation':
                     try:
@@ -618,7 +663,44 @@ class TelegramSender:
         
         # 返回发送结果
         return message_sent
-    
+
+    async def _send_video_link_fallback(self, chat_id: str, media: Dict, escaped_caption: Optional[str]) -> bool:
+        """将视频降级为带按钮的链接发送"""
+        try:
+            btn = self._create_video_buttons([
+                {
+                    'url': media['url'],
+                    'duration_ms': media.get('duration_ms', 0)
+                }
+            ])
+
+            caption_text = escaped_caption or html.escape("📺 观看视频")
+            thumbnail = media.get('thumbnail')
+
+            if thumbnail:
+                await self._retry_on_network_error(
+                    self.bot.send_photo,
+                    chat_id=chat_id,
+                    photo=thumbnail,
+                    caption=caption_text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=btn
+                )
+            else:
+                await self._retry_on_network_error(
+                    self.bot.send_message,
+                    chat_id=chat_id,
+                    text=caption_text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                    reply_markup=btn
+                )
+
+            return True
+        except Exception as fallback_error:
+            logger.error(f"降级链接发送失败: {fallback_error}")
+            return False
+
     async def _send_media_individually(self, chat_id: str, message: str, media_list: List[Dict], reply_markup=None):
         """单独发送每个媒体文件（保留原方法兼容性）"""
         return await self._send_media_individually_with_fallback(chat_id, message, media_list, reply_markup)
@@ -865,3 +947,189 @@ class TelegramSender:
         except Exception as e:
             logger.error(f"Bot连接测试失败: {e}")
             return False
+
+    async def _send_video_with_smart_download(
+        self,
+        chat_id: str,
+        video_url: str,
+        caption: Optional[str] = None,
+        thumbnail_url: Optional[str] = None
+    ) -> bool:
+        """
+        智能视频下载和发送
+
+        流程：
+        1. 检查视频信息（大小、格式）
+        2. 判断是否需要下载
+        3. 下载视频
+        4. 处理元数据（ffmpeg）
+        5. 通过本地文件发送
+        6. 清理临时文件
+
+        Args:
+            chat_id: 群聊ID
+            video_url: 视频URL
+            caption: 视频说明文字
+            thumbnail_url: 缩略图URL
+
+        Returns:
+            是否成功发送
+        """
+        if not self.downloader:
+            logger.warning("智能下载器未启用")
+            return False
+
+        video_path = None
+        try:
+            logger.info(f"🔍 检查视频信息: {video_url}")
+
+            # 步骤1: 检查视频信息
+            video_info = await self.downloader.check_video_info(video_url)
+            if not video_info:
+                logger.error("无法获取视频信息")
+                return False
+
+            # 步骤2: 判断是否能直接发送（已经在之前尝试过URL直接发送了，这里必定需要下载）
+            logger.info(f"📥 开始下载视频: {video_info.size_bytes / 1024 / 1024:.1f}MB")
+
+            # 步骤3: 下载视频
+            video_path = await self.downloader.download_video(video_url)
+            if not video_path or not video_path.exists():
+                logger.error("视频下载失败")
+                return False
+
+            # 步骤4: 处理视频元数据（确保Telegram兼容）
+            logger.info("🔧 处理视频元数据...")
+            processed_path = await self.downloader.process_video_metadata(video_path)
+            if processed_path:
+                video_path = processed_path
+
+            # 获取视频详细信息
+            video_details = await self.downloader.get_video_details(video_path)
+            duration = int(video_details.get('duration', 0)) if video_details else None
+            width = video_details.get('width', 0) if video_details else None
+            height = video_details.get('height', 0) if video_details else None
+
+            # 步骤5: 使用本地文件发送
+            logger.info(f"📤 发送视频文件: {video_path.name} ({video_path.stat().st_size / 1024 / 1024:.1f}MB)")
+
+            current_video_path = video_path
+            current_thumbnail_path = None
+            cleanup_video_paths = {video_path}
+            cleanup_thumbnail_paths = set()
+
+            if self.downloader:
+                if self.downloader.ffmpeg_available:
+                    current_thumbnail_path = await self.downloader.generate_video_thumbnail(current_video_path)
+                if not current_thumbnail_path and thumbnail_url:
+                    current_thumbnail_path = await self.downloader.download_thumbnail(thumbnail_url)
+                if current_thumbnail_path:
+                    cleanup_thumbnail_paths.add(current_thumbnail_path)
+
+            def _create_thumbnail_input():
+                if current_thumbnail_path and current_thumbnail_path.exists():
+                    thumb_file = open(current_thumbnail_path, 'rb')
+                    # Telegram 需要文件名帮助识别格式
+                    if not getattr(thumb_file, 'name', None):
+                        thumb_file.name = current_thumbnail_path.name
+                    return thumb_file
+                return None
+
+            async def _send_video_call():
+                thumb_file = None
+                try:
+                    thumb_file = _create_thumbnail_input()
+                    with open(current_video_path, 'rb') as video_file:
+                        await self.bot.send_video(
+                            chat_id=chat_id,
+                            video=video_file,
+                            caption=caption,
+                            parse_mode=ParseMode.HTML,
+                            duration=duration,
+                            width=width,
+                            height=height,
+                            supports_streaming=True,
+                            thumbnail=thumb_file
+                        )
+                finally:
+                    if thumb_file:
+                        thumb_file.close()
+
+            async def _send_document_call():
+                thumb_file = None
+                try:
+                    thumb_file = _create_thumbnail_input()
+                    with open(current_video_path, 'rb') as video_file:
+                        await self.bot.send_document(
+                            chat_id=chat_id,
+                            document=video_file,
+                            caption=caption,
+                            parse_mode=ParseMode.HTML,
+                            thumbnail=thumb_file
+                        )
+                finally:
+                    if thumb_file:
+                        thumb_file.close()
+
+            try:
+                await self._retry_on_network_error(_send_video_call)
+
+                logger.info("✅ 视频发送成功（智能下载模式）")
+                return True
+            except Exception as send_error:
+                error_text = str(send_error).lower()
+                too_large = 'request entity too large' in error_text or 'file is too big' in error_text
+
+                if not too_large:
+                    raise
+
+                logger.warning("send_video 返回文件过大，改用 send_document 方式上传")
+
+                compressed_path = None
+                if self.downloader and self.downloader.ffmpeg_available:
+                    compressed_path = await self.downloader.compress_video_to_limit(
+                        current_video_path,
+                        self.MAX_VIDEO_SIZE,
+                        duration
+                    )
+
+                if compressed_path and compressed_path.exists() and compressed_path.stat().st_size < self.MAX_VIDEO_SIZE:
+                    logger.info("压缩后重试 send_video")
+                    current_video_path = compressed_path
+                    cleanup_video_paths.add(compressed_path)
+                    if self.downloader:
+                        current_thumbnail_path = await self.downloader.generate_video_thumbnail(current_video_path)
+                        if current_thumbnail_path:
+                            cleanup_thumbnail_paths.add(current_thumbnail_path)
+                    try:
+                        await self._retry_on_network_error(_send_video_call)
+                        logger.info("✅ 视频发送成功（压缩后）")
+                        return True
+                    except Exception as retry_error:
+                        logger.warning(f"压缩后发送仍失败: {retry_error}")
+
+                await self._retry_on_network_error(_send_document_call)
+
+                logger.info("✅ 视频发送成功（文档模式回退）")
+                return True
+
+        except Exception as e:
+            logger.error(f"智能视频发送失败: {e}")
+            return False
+
+        finally:
+            # 步骤6: 清理临时文件
+            if self.config.auto_cleanup_downloads:
+                for path in cleanup_video_paths:
+                    if path and path.exists():
+                        try:
+                            path.unlink()
+                            logger.debug(f"已清理临时视频文件: {path.name}")
+                        except Exception as e:
+                            logger.warning(f"清理临时视频失败: {e}")
+                for thumb_path in cleanup_thumbnail_paths:
+                    if thumb_path and thumb_path.exists():
+                        try:
+                            thumb_path.unlink()
+                        except Exception as e:
+                            logger.warning(f"清理缩略图失败: {e}")

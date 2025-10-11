@@ -288,12 +288,23 @@ class TwitterToTelegramConverter:
             real_size = video.get('size_bytes', 0)
         
         # 第二步：视频大小验证（参考 RSS Bot 的 maxSize 检查）
-        MAX_VIDEO_SIZE = 50 * 1024 * 1024  # 50MB，类似 RSS Bot 的 MEDIA_MAX_SIZE
-        
-        if real_size > MAX_VIDEO_SIZE:
-            logger.info(f"视频过大 ({real_size/1024/1024:.1f}MB > 50MB)")
-            # 第三步：智能回退策略（参考 RSS Bot 的 typeFallbackTo = Image）
-            return await self._video_fallback_to_thumbnail(original_url, thumbnail, duration_ms, bitrate, real_size)
+        size_limit = self.max_video_size_bytes or (50 * 1024 * 1024)
+
+        if real_size > size_limit:
+            limit_mb = size_limit / (1024 * 1024)
+            logger.info(
+                f"视频过大 ({real_size/1024/1024:.1f}MB > {limit_mb:.1f}MB)，标记为智能下载"
+            )
+            return {
+                'type': 'video',
+                'url': original_url,
+                'thumbnail': thumbnail,
+                'duration_ms': duration_ms,
+                'bitrate': bitrate,
+                'real_size': real_size,
+                'requires_download': True,
+                'fallback_reason': '视频超过配置大小限制，需要智能下载'
+            }
         
         # 第四步：检查视频格式和编码（参考 RSS Bot 的内容验证）
         if video.get('needs_validation', False):
