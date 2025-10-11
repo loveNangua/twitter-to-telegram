@@ -17,8 +17,8 @@ import logging
 import subprocess
 import shutil
 from pathlib import Path
-from typing import Optional, Dict, Tuple
-from dataclasses import dataclass
+from typing import Optional, Dict, Tuple, Set
+from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +34,19 @@ class VideoInfo:
     format: str = ""
     can_direct_send: bool = False
     needs_processing: bool = False
+
+
+@dataclass
+class PreparedVideo:
+    """为Telegram发送准备的视频信息"""
+    video_path: Path
+    thumbnail_path: Optional[Path]
+    send_as_document: bool
+    duration: Optional[int]
+    width: Optional[int]
+    height: Optional[int]
+    file_size: int
+    cleanup_files: Set[Path] = field(default_factory=set)
 
 
 class SmartMediaDownloader:
@@ -246,6 +259,80 @@ class SmartMediaDownloader:
         except Exception as e:
             logger.warning(f"下载缩略图失败: {e}")
             return None
+
+    async def prepare_video_for_telegram(
+        self,
+        video_url: str,
+        thumbnail_url: Optional[str],
+        max_video_size: int,
+    ) -> PreparedVideo:
+        """下载并处理视频，使其满足Telegram发送要求"""
+
+        # 步骤1: 下载原始视频
+        video_path = await self.download_video(video_url)
+        if not video_path or not video_path.exists():
+            raise RuntimeError("视频下载失败")
+
+        cleanup_files: Set[Path] = {video_path}
+
+        # 步骤2: 处理元数据
+        processed_path = await self.process_video_metadata(video_path)
+        if processed_path and processed_path.exists():
+            video_path = processed_path
+            cleanup_files.add(processed_path)
+
+        # 步骤3: 获取视频信息
+        video_details = await self.get_video_details(video_path)
+        duration = int(video_details.get('duration', 0)) if video_details else None
+        width = video_details.get('width', 0) if video_details else None
+        height = video_details.get('height', 0) if video_details else None
+
+        # 步骤4: 准备缩略图
+        thumbnail_path = None
+        if self.ffmpeg_available:
+            thumbnail_path = await self.generate_video_thumbnail(video_path)
+            if thumbnail_path:
+                cleanup_files.add(thumbnail_path)
+
+        if not thumbnail_path and thumbnail_url:
+            thumbnail_path = await self.download_thumbnail(thumbnail_url)
+            if thumbnail_path:
+                cleanup_files.add(thumbnail_path)
+
+        file_size = video_path.stat().st_size
+        send_as_document = False
+
+        # 步骤5: 判断是否需要压缩
+        if file_size > max_video_size and self.ffmpeg_available:
+            compressed_path = await self.compress_video_to_limit(
+                video_path,
+                max_video_size,
+                duration
+            )
+            if compressed_path and compressed_path.exists() and compressed_path.stat().st_size < file_size:
+                cleanup_files.add(compressed_path)
+                video_path = compressed_path
+                file_size = video_path.stat().st_size
+                # 压缩后重新生成缩略图（保持一致）
+                if self.ffmpeg_available:
+                    new_thumb = await self.generate_video_thumbnail(video_path)
+                    if new_thumb:
+                        cleanup_files.add(new_thumb)
+                        thumbnail_path = new_thumb
+
+        if file_size > max_video_size:
+            send_as_document = True
+
+        return PreparedVideo(
+            video_path=video_path,
+            thumbnail_path=thumbnail_path,
+            send_as_document=send_as_document,
+            duration=duration,
+            width=width,
+            height=height,
+            file_size=file_size,
+            cleanup_files=cleanup_files,
+        )
 
     async def generate_video_thumbnail(
         self,

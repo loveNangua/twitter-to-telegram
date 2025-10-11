@@ -1352,8 +1352,8 @@ class TwitterSubscriptionBot:
             await self._cleanup_application()
         if self._stop_event and not self._stop_event.is_set():
             self._stop_event.set()
-        if self.telegram_sender and hasattr(self.telegram_sender, 'session') and self.telegram_sender.session:
-            await self.telegram_sender.session.close()
+        if self.telegram_sender and hasattr(self.telegram_sender, 'shutdown'):
+            await self.telegram_sender.shutdown()
         logger.info("Telegram机器人已停止")
 
     def request_restart(self):

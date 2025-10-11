@@ -35,6 +35,14 @@ class BotConfig:
         'max_media_group_size': 10,  # 媒体组最大数量
         'send_video_thumbnails': True,  # 是否发送视频缩略图
         'show_video_info': True,  # 是否显示视频详细信息
+
+        # 智能视频下载配置
+        'enable_smart_download': True,  # 是否启用智能下载
+        'use_local_bot_api': True,  # 是否使用自建Bot API
+        'local_bot_api_url': 'http://twitter-to-telegram.zeabur.app',  # 自建Bot API地址
+        'video_download_dir': 'downloads/videos',  # 视频下载目录
+        'auto_cleanup_downloads': True,  # 是否自动清理下载文件
+        'download_timeout': 300,  # 下载超时（秒）
         
         # 重试和错误处理配置
         'retry_attempts': 5,  # 重试次数
@@ -338,6 +346,35 @@ class BotConfig:
             'filter_replies': False,
             'min_content_length': 1,
         })
+
+    # 智能下载配置属性
+    @property
+    def enable_smart_download(self) -> bool:
+        return self.config.get('enable_smart_download', True)
+
+    @property
+    def use_local_bot_api(self) -> bool:
+        return self.config.get('use_local_bot_api', True)
+
+    @property
+    def local_bot_api_url(self) -> str:
+        return self.config.get('local_bot_api_url', 'http://twitter-to-telegram.zeabur.app')
+
+    @property
+    def video_download_dir(self) -> str:
+        return self.config.get('video_download_dir', 'downloads/videos')
+
+    @property
+    def auto_cleanup_downloads(self) -> bool:
+        return self.config.get('auto_cleanup_downloads', True)
+
+    @property
+    def download_timeout(self) -> int:
+        return self.config.get('download_timeout', 300)
+
+    @property
+    def media_worker_concurrency(self) -> int:
+        return self.config.get('media_worker_concurrency', 1)
     
     def setup_logging(self):
         """设置日志配置"""
