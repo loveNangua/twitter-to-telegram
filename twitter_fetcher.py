@@ -1048,41 +1048,66 @@ class TweetScheduler:
             logger.error(f"定时用户检查时发生错误: {e}")
     
     async def check_regular_users(self):
-        """检查所有订阅用户"""
+        """检查所有订阅用户。使用细粒度事务降低SQLite锁定时间"""
         try:
             # 获取所有被订阅的用户
             all_users = self.subscription_manager.get_all_subscribed_users()
-            
+
             if not all_users:
                 return
-            
+
             all_users_list = list(all_users)
             total_users = len(all_users_list)
-            
+
             logger.info(f"本轮检查 {total_users} 个订阅用户")
-            
+
             # 更新统计信息
             self.twitter_fetcher.fetch_stats['last_run'] = datetime.now().isoformat()
-            
+
             # 批量获取推文（所有用户都按常规模式获取）
             self.current_task = asyncio.create_task(
                 self.twitter_fetcher.batch_fetch_users(all_users_list, [])
             )
-            
+
             user_tweets = await self.current_task
-            
+
             # 处理每个用户的新推文 & 用户不存在情况
             for username, tweets in user_tweets.items():
                 if isinstance(tweets, str) and tweets == '__USER_NOT_FOUND__':
                     await self._handle_user_not_found(username)
                     continue
-                if tweets:
+
+                if not tweets:
+                    continue
+
+                transaction_started = False
+                if self.twitter_fetcher.cache.use_sqlite:
+                    try:
+                        self.twitter_fetcher.cache.conn.execute("BEGIN IMMEDIATE TRANSACTION")
+                        transaction_started = True
+                    except Exception as e:
+                        logger.warning(f"@{username}: 无法开启事务，改为非事务模式: {e}")
+
+                try:
                     await self.process_user_tweets(username, tweets)
-            
-            logger.info(f"所有订阅用户检查完成")
-            
+                    if transaction_started:
+                        self.twitter_fetcher.cache.conn.commit()
+                except KeyboardInterrupt:
+                    if transaction_started:
+                        self.twitter_fetcher.cache.conn.rollback()
+                    logger.warning(f"@{username}: 检测到用户中断，停止处理")
+                    raise
+                except Exception as e:
+                    if transaction_started:
+                        self.twitter_fetcher.cache.conn.rollback()
+                    logger.error(f"@{username}: 处理推文失败: {e}")
+                    raise
+
+            logger.info("所有订阅用户检查完成")
+
         except Exception as e:
             logger.error(f"检查订阅用户时发生错误: {e}")
+            raise
     
     async def check_pending_users(self):
         """检查待处理用户（每次处理的数量由配置决定）"""
@@ -1116,47 +1141,61 @@ class TweetScheduler:
             logger.error(f"检查待处理用户时发生错误: {e}")
     
     async def _process_pending_batch(self, chat_id: str, usernames: List[str]):
-        """处理一批待处理用户"""
-        try:
-            total_new_tweets = 0
-            
-            # 控制台日志，聊天中不发送进度/统计
-            logger.info(f"开始处理 {len(usernames)} 个延迟订阅用户: {usernames}")
-            
-            for username in usernames:
+        """处理一批待处理用户（按用户细粒度事务）"""
+        total_new_tweets = 0
+
+        logger.info(f"开始处理 {len(usernames)} 个延迟订阅用户: {usernames}")
+
+        for username in usernames:
+            logger.info(f"处理延迟用户 @{username}")
+
+            # 检查是否为新用户
+            user_state = self.twitter_fetcher.cache.get_user_state(username)
+            is_new_user = user_state.last_timestamp == 0
+
+            # 获取推文
+            try:
+                tweets = await self.twitter_fetcher.fetch_user_tweets(
+                    username,
+                    get_all_for_new_user=is_new_user
+                )
+            except UserNotFoundError:
+                await self._handle_user_not_found(username)
+                continue
+
+            if not tweets:
+                logger.info(f"@{username} 暂无新推文")
+                continue
+
+            transaction_started = False
+            if self.twitter_fetcher.cache.use_sqlite:
                 try:
-                    logger.info(f"处理延迟用户 @{username}")
-                    
-                    # 检查是否为新用户
-                    user_state = self.twitter_fetcher.cache.get_user_state(username)
-                    is_new_user = user_state.last_timestamp == 0
-                    
-                    # 获取推文
-                    try:
-                        tweets = await self.twitter_fetcher.fetch_user_tweets(username, get_all_for_new_user=is_new_user)
-                    except UserNotFoundError:
-                        await self._handle_user_not_found(username)
-                        continue
-                    
-                    if tweets:
-                        total_new_tweets += len(tweets)
-                        logger.info(f"@{username} 获取到 {len(tweets)} 条推文")
-                        
-                        # 逐条发送推文
-                        for tweet in tweets:
-                            await self.process_user_tweets(username, [tweet])
-                    else:
-                        logger.info(f"@{username} 暂无新推文")
-                        
+                    self.twitter_fetcher.cache.conn.execute("BEGIN IMMEDIATE TRANSACTION")
+                    transaction_started = True
                 except Exception as e:
-                    logger.error(f"处理延迟用户 @{username} 失败: {e}")
-            
-            # 完成后仅记录日志
-            logger.info(f"延迟处理完成，共推送 {total_new_tweets} 条推文，群聊 {chat_id}")
-            
-        except Exception as e:
-            logger.error(f"处理延迟批次时发生错误: {e}")
-            logger.error(f"处理延迟用户时发生错误（群聊 {chat_id}）: {str(e)}")
+                    logger.warning(f"待处理 @{username}: 无法开启事务，改为非事务模式: {e}")
+
+            try:
+                total_new_tweets += len(tweets)
+                logger.info(f"@{username} 获取到 {len(tweets)} 条推文")
+
+                for tweet in tweets:
+                    await self.process_user_tweets(username, [tweet])
+
+                if transaction_started:
+                    self.twitter_fetcher.cache.conn.commit()
+            except KeyboardInterrupt:
+                if transaction_started:
+                    self.twitter_fetcher.cache.conn.rollback()
+                logger.warning(f"待处理 @{username}: 检测到用户中断，终止批次处理")
+                raise
+            except Exception as e:
+                if transaction_started:
+                    self.twitter_fetcher.cache.conn.rollback()
+                logger.error(f"待处理 @{username}: 处理失败: {e}")
+                raise
+
+        logger.info(f"延迟处理完成，共推送 {total_new_tweets} 条推文，群聊 {chat_id}")
 
     async def _handle_user_not_found(self, username: str):
         """当用户不存在时：删除所有订阅并通知相关群聊"""
@@ -1187,28 +1226,28 @@ class TweetScheduler:
         """处理单个用户的新推文"""
         try:
             successfully_sent_tweets = []
-            
+
             for tweet in tweets:
                 # 广播推文
                 success = await self.bot.broadcast_tweet(tweet, username)
-                
+
                 if success:
                     successfully_sent_tweets.append(tweet)
                     logger.debug(f"@{username} 的推文 {tweet.get('id', 'unknown')} 发送成功")
                 else:
                     logger.warning(f"@{username} 的推文 {tweet.get('id', 'unknown')} 发送失败，跳过缓存更新")
-                
+
                 # 单条发送限速已在 TelegramSender 内按 chat 控制
-            
+
             # 只为成功发送的推文更新缓存
             if successfully_sent_tweets:
                 logger.info(f"@{username}: {len(successfully_sent_tweets)}/{len(tweets)} 条推文发送成功，更新缓存")
-                
+
                 # 更新用户状态，只记录成功发送的推文
                 user_state = self.twitter_fetcher.cache.get_user_state(username)
                 for tweet in successfully_sent_tweets:
                     user_state.update_with_tweet(tweet)
-                
+
                 # 保存缓存
                 if self.twitter_fetcher.cache.use_sqlite:
                     # SQLite 后端：需要手动持久化
@@ -1217,15 +1256,22 @@ class TweetScheduler:
                         "INSERT OR REPLACE INTO tweet_state(username, last_timestamp, sliding_window, sliding_window_size, last_updated) VALUES (?, ?, ?, ?, ?)",
                         (username.lower(), user_state.last_timestamp, json.dumps(user_state.sliding_window), user_state.sliding_window_size, user_state.last_updated)
                     )
-                    self.twitter_fetcher.cache.conn.commit()
+                    # 不在这里提交，由批量事务控制
                 else:
                     # JSON 后端：手动保存
                     self.twitter_fetcher.cache.save_cache()
             else:
                 logger.warning(f"@{username}: 所有推文发送失败，不更新缓存")
-                
+
+        except KeyboardInterrupt:
+            # 用户中断，向上传播
+            logger.warning(f"@{username}: 检测到用户中断，停止处理...")
+            raise
+
         except Exception as e:
-            logger.error(f"处理 @{username} 的推文时出错: {e}")
+            # 发生异常，记录日志并继续
+            logger.error(f"@{username}: 处理推文时出错: {e}")
+            raise
     
     async def manual_check_user(self, username: str) -> Dict:
         """手动检查单个用户的更新"""
