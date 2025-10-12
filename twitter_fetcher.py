@@ -523,6 +523,7 @@ class TwitterFetcher:
             return []
         
         # 步骤1: 获取用户状态
+        log_media_details = getattr(self.config, 'log_media_filter_details', False)
         filter_config = self.config.filter_config
         sliding_window_size = filter_config.get('sliding_window_size', 100)
         user_state = self.cache.get_user_state(username, sliding_window_size)
@@ -563,10 +564,13 @@ class TwitterFetcher:
             # 统计过滤情况
             filtered_main = sum(1 for t in media_filtered_tweets if not t.get('_from_conversation', False))
             filtered_conv = sum(1 for t in media_filtered_tweets if t.get('_from_conversation', False))
-            if filtered_conv > 0:
-                logger.info(f"@{username}: 媒体过滤后剩余 {len(media_filtered_tweets)} 条（主: {filtered_main}, conv: {filtered_conv}）")
+            if log_media_details:
+                if filtered_conv > 0:
+                    logger.info(f"@{username}: 媒体过滤后剩余 {len(media_filtered_tweets)} 条（主: {filtered_main}, conv: {filtered_conv}）")
+                else:
+                    logger.info(f"@{username}: 媒体过滤后剩余 {len(media_filtered_tweets)} 条推文")
             else:
-                logger.info(f"@{username}: 媒体过滤后剩余 {len(media_filtered_tweets)} 条推文")
+                logger.debug(f"@{username}: 媒体过滤后剩余 {len(media_filtered_tweets)} 条推文")
         else:
             media_filtered_tweets = timestamp_filtered_tweets
             logger.debug(f"@{username}: 禁用媒体过滤")
@@ -627,7 +631,8 @@ class TwitterFetcher:
         
         # 最终结果日志
         if content_filtered_tweets:
-            logger.info(f"@{username}: 最终获得 {len(content_filtered_tweets)} 条新推文")
+            if log_media_details:
+                logger.info(f"@{username}: 最终获得 {len(content_filtered_tweets)} 条新推文")
         else:
             logger.debug(f"@{username}: 没有新推文（已被过滤或全部是旧推文）")
         
@@ -784,6 +789,7 @@ class TwitterFetcher:
     
     def _contains_blocked_keyword(self, tweet: Dict, blocked_keywords: List[str]) -> bool:
         """检查推文是否包含黑名单关键词"""
+        log_media_details = getattr(self.config, 'log_media_filter_details', False)
         # 获取推文文本（处理转推情况）
         if 'retweetedStatus' in tweet:
             content = tweet['retweetedStatus'].get('text', '')
@@ -805,7 +811,10 @@ class TwitterFetcher:
         for keyword in blocked_keywords:
             keyword_lower = keyword.lower()
             if keyword_lower in content_lower:
-                logger.info(f"发现黑名单关键词: '{keyword}' 在推文中")
+                if log_media_details:
+                    logger.info(f"发现黑名单关键词: '{keyword}' 在推文中")
+                else:
+                    logger.debug(f"发现黑名单关键词: '{keyword}' 在推文中")
                 return True
         
         return False
@@ -830,18 +839,30 @@ class TwitterFetcher:
         async def fetch_single_user(username: str):
             async with semaphore:
                 is_new_user = username in new_users
-                try:
-                    tweets = await self.fetch_user_tweets(username, get_all_for_new_user=is_new_user)
-                    results[username] = tweets
-                except UserNotFoundError:
-                    # 使用特殊哨兵值，交由调度器处理清理与通知
-                    results[username] = '__USER_NOT_FOUND__'
-                except Exception as e:
-                    logger.error(f"批量获取 @{username} 失败: {e}")
-                    results[username] = []
+                attempts = getattr(self.config, 'fetch_retry_attempts', 3)
+                delay = max(0, getattr(self.config, 'fetch_retry_delay', 3))
+                for attempt in range(1, max(1, attempts) + 1):
+                    try:
+                        tweets = await self.fetch_user_tweets(username, get_all_for_new_user=is_new_user)
+                        results[username] = tweets
+                        break
+                    except UserNotFoundError:
+                        results[username] = '__USER_NOT_FOUND__'
+                        break
+                    except Exception as e:
+                        if attempt >= attempts:
+                            logger.error(f"批量获取 @{username} 失败（已重试 {attempt} 次）: {e}")
+                            results[username] = []
+                        else:
+                            logger.warning(
+                                f"批量获取 @{username} 失败（第 {attempt} 次），{delay}s 后重试: {e}"
+                            )
+                            if delay > 0:
+                                await asyncio.sleep(delay)
+                        continue
                 # 添加延迟避免过于频繁的请求
                 # 发送限速已在 TelegramSender 内按 chat 控制，这里不再额外延迟
-        
+
         # 创建任务
         tasks = [fetch_single_user(username) for username in usernames]
         
@@ -1064,44 +1085,69 @@ class TweetScheduler:
             # 更新统计信息
             self.twitter_fetcher.fetch_stats['last_run'] = datetime.now().isoformat()
 
-            # 批量获取推文（所有用户都按常规模式获取）
-            self.current_task = asyncio.create_task(
-                self.twitter_fetcher.batch_fetch_users(all_users_list, [])
-            )
+            # 启动抓取与处理的生产者消费者模型
+            queue: asyncio.Queue = asyncio.Queue()
 
-            user_tweets = await self.current_task
-
-            # 处理每个用户的新推文 & 用户不存在情况
-            for username, tweets in user_tweets.items():
-                if isinstance(tweets, str) and tweets == '__USER_NOT_FOUND__':
-                    await self._handle_user_not_found(username)
-                    continue
-
-                if not tweets:
-                    continue
-
-                transaction_started = False
-                if self.twitter_fetcher.cache.use_sqlite:
-                    try:
-                        self.twitter_fetcher.cache.conn.execute("BEGIN IMMEDIATE TRANSACTION")
-                        transaction_started = True
-                    except Exception as e:
-                        logger.warning(f"@{username}: 无法开启事务，改为非事务模式: {e}")
-
+            async def producer():
                 try:
-                    await self.process_user_tweets(username, tweets)
-                    if transaction_started:
-                        self.twitter_fetcher.cache.conn.commit()
-                except KeyboardInterrupt:
-                    if transaction_started:
-                        self.twitter_fetcher.cache.conn.rollback()
-                    logger.warning(f"@{username}: 检测到用户中断，停止处理")
-                    raise
-                except Exception as e:
-                    if transaction_started:
-                        self.twitter_fetcher.cache.conn.rollback()
-                    logger.error(f"@{username}: 处理推文失败: {e}")
-                    raise
+                    results = await self.twitter_fetcher.batch_fetch_users(all_users_list, [])
+                    for username, tweets in results.items():
+                        await queue.put((username, tweets))
+                finally:
+                    for _ in range(worker_count):
+                        await queue.put(None)
+
+            async def consumer(worker_id: int):
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        queue.task_done()
+                        break
+
+                    username, tweets = item
+                    try:
+                        if isinstance(tweets, str) and tweets == '__USER_NOT_FOUND__':
+                            await self._handle_user_not_found(username)
+                            continue
+
+                        if not tweets:
+                            continue
+
+                        transaction_started = False
+                        if self.twitter_fetcher.cache.use_sqlite:
+                            conn = self.twitter_fetcher.cache.conn
+                            if conn.in_transaction:
+                                logger.debug(f"Worker {worker_id} @{username}: 已在事务中，跳过显式BEGIN")
+                            else:
+                                try:
+                                    conn.execute("BEGIN IMMEDIATE TRANSACTION")
+                                    transaction_started = True
+                                except Exception as e:
+                                    logger.warning(f"Worker {worker_id} @{username}: 无法开启事务: {e}")
+                        try:
+                            await self.process_user_tweets(username, tweets)
+                            if transaction_started:
+                                self.twitter_fetcher.cache.conn.commit()
+                        except KeyboardInterrupt:
+                            if transaction_started:
+                                self.twitter_fetcher.cache.conn.rollback()
+                            logger.warning(f"Worker {worker_id} @{username}: 中断，停止处理")
+                            raise
+                        except Exception as e:
+                            if transaction_started:
+                                self.twitter_fetcher.cache.conn.rollback()
+                            logger.error(f"Worker {worker_id} @{username}: 处理推文失败: {e}")
+                    finally:
+                        queue.task_done()
+
+            worker_count = getattr(self.config, 'fetch_worker_concurrency', 2)
+            workers = [asyncio.create_task(consumer(i)) for i in range(worker_count)]
+            producer_task = asyncio.create_task(producer())
+
+            await asyncio.gather(producer_task)
+            await queue.join()
+            for worker in workers:
+                await worker
 
             logger.info("所有订阅用户检查完成")
 
@@ -1169,11 +1215,15 @@ class TweetScheduler:
 
             transaction_started = False
             if self.twitter_fetcher.cache.use_sqlite:
-                try:
-                    self.twitter_fetcher.cache.conn.execute("BEGIN IMMEDIATE TRANSACTION")
-                    transaction_started = True
-                except Exception as e:
-                    logger.warning(f"待处理 @{username}: 无法开启事务，改为非事务模式: {e}")
+                conn = self.twitter_fetcher.cache.conn
+                if conn.in_transaction:
+                    logger.debug(f"待处理 @{username}: 已在事务中，跳过显式BEGIN")
+                else:
+                    try:
+                        conn.execute("BEGIN IMMEDIATE TRANSACTION")
+                        transaction_started = True
+                    except Exception as e:
+                        logger.warning(f"待处理 @{username}: 无法开启事务，改为非事务模式: {e}")
 
             try:
                 total_new_tweets += len(tweets)

@@ -288,10 +288,14 @@ class SmartMediaDownloader:
         width = video_details.get('width', 0) if video_details else None
         height = video_details.get('height', 0) if video_details else None
 
-        # 步骤4: 准备缩略图
+        # 步骤4: 准备缩略图（尽量避开开头黑帧）
         thumbnail_path = None
+        thumb_timestamp = 1
+        if duration and duration > 3:
+            # 取视频 10% 处，避免落在完全黑帧，确保不超过总时长
+            thumb_timestamp = max(1, min(int(duration * 0.1), max(duration - 1, 1)))
         if self.ffmpeg_available:
-            thumbnail_path = await self.generate_video_thumbnail(video_path)
+            thumbnail_path = await self.generate_video_thumbnail(video_path, timestamp=thumb_timestamp)
             if thumbnail_path:
                 cleanup_files.add(thumbnail_path)
 
@@ -303,11 +307,16 @@ class SmartMediaDownloader:
         file_size = video_path.stat().st_size
         send_as_document = False
 
+        # 对于自建 Bot API，允许更大的上传尺寸（最高 2GB）
+        effective_max_size = max_video_size
+        if self.use_local_bot_api:
+            effective_max_size = max(max_video_size, self.LOCAL_BOT_API_VIDEO_LIMIT)
+
         # 步骤5: 判断是否需要压缩
-        if enable_compression and file_size > max_video_size and self.ffmpeg_available:
+        if enable_compression and file_size > effective_max_size and self.ffmpeg_available:
             compressed_path = await self.compress_video_to_limit(
                 video_path,
-                max_video_size,
+                effective_max_size,
                 duration
             )
             if compressed_path and compressed_path.exists() and compressed_path.stat().st_size < file_size:
@@ -316,12 +325,12 @@ class SmartMediaDownloader:
                 file_size = video_path.stat().st_size
                 # 压缩后重新生成缩略图（保持一致）
                 if self.ffmpeg_available:
-                    new_thumb = await self.generate_video_thumbnail(video_path)
+                    new_thumb = await self.generate_video_thumbnail(video_path, timestamp=thumb_timestamp)
                     if new_thumb:
                         cleanup_files.add(new_thumb)
                         thumbnail_path = new_thumb
 
-        if file_size > max_video_size:
+        if file_size > effective_max_size:
             send_as_document = True
 
         return PreparedVideo(

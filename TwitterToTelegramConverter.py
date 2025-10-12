@@ -136,6 +136,7 @@ class TwitterToTelegramConverter:
         result = {
             'id': tweet.get('id'),
             'username': None,
+            'retweeter': None,
             'content': None,
             'tags': [],
             'media': {'images': [], 'videos': [], 'gifs': []},
@@ -144,10 +145,14 @@ class TwitterToTelegramConverter:
             'quoted_tweet': None
         }
 
+        # 标记是否来自 conversation（用于媒体筛选）
+        result['from_conversation'] = bool(tweet.get('_from_conversation'))
+
         # 处理转推
         if 'retweetedStatus' in tweet:
             result['is_retweet'] = True
             result['username'] = tweet['retweetedStatus'].get('user', {}).get('screenName', 'Unknown')
+            result['retweeter'] = tweet.get('user', {}).get('screenName', 'Unknown')
             content_tweet = tweet['retweetedStatus']
         else:
             result['username'] = tweet.get('user', {}).get('screenName', 'Unknown')
@@ -439,7 +444,7 @@ class TwitterToTelegramConverter:
         # 保留一些常用字符如 # @ . ! ? : ; - 
         
         # 这些字符通常起分隔作用，用空格替换
-        separator_chars = ['_', '(', ')', '[', ']', '{', '}', '|']
+        separator_chars = ['(', ')', '[', ']', '{', '}', '|']
         
         # 这些字符直接移除
         remove_chars = ['*', '~', '`', '>', '+', '=']
@@ -468,12 +473,15 @@ class TwitterToTelegramConverter:
         parts = []
 
         # 1. 用户名（使用 #用户名 格式）
-        username = f"#{parsed['username']}"
-        if parsed['is_retweet']:
-            username += " 🔄"
+        display_name = self._clean_markdown_chars(parsed['username']) if parsed['username'] else 'Unknown'
+        if parsed['is_retweet'] and parsed.get('retweeter'):
+            retweeter = self._clean_markdown_chars(parsed['retweeter'])
+            first_line = f"#{retweeter} 🔁 @{display_name}"
+        else:
+            first_line = f"#{display_name}"
         if parsed['is_reply']:
-            username += " 💬"
-        parts.append(username)
+            first_line += " 💬"
+        parts.append(first_line)
 
         # 2. 内容（清理特殊字符和标签）
         if parsed['content']:
@@ -519,52 +527,55 @@ class TwitterToTelegramConverter:
     async def _validate_and_extract_media(self, parsed: Dict) -> List[Dict]:
         """验证并提取媒体信息供Telegram使用"""
         media_list = []
+        only_videos = parsed.get('from_conversation', False)
 
         # 图片 - 添加验证和格式转换
-        for img in parsed['media']['images']:
-            original_url = img['url']
-            media_item = {
-                'type': 'photo',
-                'url': original_url,
-                'original_type': 'photo'
-            }
-            
-            # 获取真实媒体信息
-            media_info = await self._get_media_info(original_url)
-            if media_info['valid']:
-                # 首先尝试格式转换（参考 RSS Bot）
-                conversion_result = self._convert_image_format(original_url, media_info['content_type'])
-                if conversion_result['converted']:
-                    media_item['url'] = conversion_result['url']
-                    media_item['conversion_info'] = conversion_result['reason']
-                    logger.info(f"图片格式转换: {conversion_result['reason']}")
+        if not only_videos:
+            for img in parsed['media']['images']:
+                original_url = img['url']
+                media_item = {
+                    'type': 'photo',
+                    'url': original_url,
+                    'original_type': 'photo'
+                }
                 
-                # 检查大小限制 - Telegram 图片限制：5MB
-                if media_info['size'] > 5 * 1024 * 1024:
-                    logger.warning(f"图片过大 ({media_info['size']/1024/1024:.1f}MB)，标记为文档发送")
-                    media_item['type'] = 'document'
-                    media_item['size_bytes'] = media_info['size']
-                    # 如果转换了格式，恢复原URL用于文档发送
+                # 获取真实媒体信息
+                media_info = await self._get_media_info(original_url)
+                if media_info['valid']:
+                    # 首先尝试格式转换（参考 RSS Bot）
+                    conversion_result = self._convert_image_format(original_url, media_info['content_type'])
                     if conversion_result['converted']:
-                        media_item['url'] = original_url
+                        media_item['url'] = conversion_result['url']
+                        media_item['conversion_info'] = conversion_result['reason']
+                        logger.info(f"图片格式转换: {conversion_result['reason']}")
+                    
+                    # 检查大小限制 - Telegram 图片限制：5MB
+                    if media_info['size'] > 5 * 1024 * 1024:
+                        logger.warning(f"图片过大 ({media_info['size']/1024/1024:.1f}MB)，标记为文档发送")
+                        media_item['type'] = 'document'
+                        media_item['size_bytes'] = media_info['size']
+                        # 如果转换了格式，恢复原URL用于文档发送
+                        if conversion_result['converted']:
+                            media_item['url'] = original_url
+                    
+                    # 检查是否是完全不支持的格式（转换后仍然不支持的）
+                    content_type = media_info['content_type'].lower()
+                    if (not conversion_result['converted'] and content_type and 
+                        not any(t in content_type for t in ['jpeg', 'jpg', 'png', 'gif', 'webp'])):
+                        logger.warning(f"不支持的图片格式: {content_type}，标记为文档发送")
+                        media_item['type'] = 'document'
+                        media_item['size_bytes'] = media_info['size']
                 
-                # 检查是否是完全不支持的格式（转换后仍然不支持的）
-                content_type = media_info['content_type'].lower()
-                if (not conversion_result['converted'] and content_type and 
-                    not any(t in content_type for t in ['jpeg', 'jpg', 'png', 'gif', 'webp'])):
-                    logger.warning(f"不支持的图片格式: {content_type}，标记为文档发送")
-                    media_item['type'] = 'document'
-                    media_item['size_bytes'] = media_info['size']
-            
-            media_list.append(media_item)
+                media_list.append(media_item)
 
         # GIF - 保持原有逻辑
-        for gif in parsed['media']['gifs']:
-            media_list.append({
-                'type': 'animation',
-                'url': gif['url'],
-                'thumbnail': gif['thumbnail']
-            })
+        if not only_videos:
+            for gif in parsed['media']['gifs']:
+                media_list.append({
+                    'type': 'animation',
+                    'url': gif['url'],
+                    'thumbnail': gif['thumbnail']
+                })
 
         # 视频 - 参考 RSS Bot 的智能处理逻辑
         for video in parsed['media']['videos']:
@@ -601,22 +612,25 @@ class TwitterToTelegramConverter:
     def _extract_media_sync(self, parsed: Dict) -> List[Dict]:
         """同步版本的媒体提取，避免事件循环冲突"""
         media_list = []
+        only_videos = parsed.get('from_conversation', False)
         
         # 图片 - 简化处理，避免异步调用
-        for img in parsed['media']['images']:
-            media_list.append({
-                'type': 'photo',
-                'url': img['url'],
-                'original_type': 'photo'
-            })
+        if not only_videos:
+            for img in parsed['media']['images']:
+                media_list.append({
+                    'type': 'photo',
+                    'url': img['url'],
+                    'original_type': 'photo'
+                })
         
         # GIF
-        for gif in parsed['media']['gifs']:
-            media_list.append({
-                'type': 'animation',
-                'url': gif['url'],
-                'thumbnail': gif.get('thumbnail')
-            })
+        if not only_videos:
+            for gif in parsed['media']['gifs']:
+                media_list.append({
+                    'type': 'animation',
+                    'url': gif['url'],
+                    'thumbnail': gif.get('thumbnail')
+                })
         
         # 视频 - 简化处理，根据预估大小判断
         for video in parsed['media']['videos']:

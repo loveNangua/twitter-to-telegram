@@ -43,6 +43,13 @@ class BotConfig:
         'video_download_dir': 'downloads/videos',  # 视频下载目录
         'auto_cleanup_downloads': True,  # 是否自动清理下载文件
         'download_timeout': 300,  # 下载超时（秒）
+        'media_worker_concurrency': 1,  # 下载处理线程数
+        'media_upload_concurrency': 1,  # 上传并发限制
+        'log_media_filter_details': False,  # 是否输出详细媒体过滤日志
+        'fetch_retry_attempts': 3,  # 获取推文失败时的重试次数
+        'fetch_retry_delay': 3,  # 获取推文失败时的重试间隔（秒）
+        'media_worker_concurrency': 1,  # 下载处理线程数
+        'media_upload_concurrency': 1,  # 上传并发限制
         
         # 重试和错误处理配置
         'retry_attempts': 5,  # 重试次数
@@ -375,6 +382,26 @@ class BotConfig:
     @property
     def media_worker_concurrency(self) -> int:
         return self.config.get('media_worker_concurrency', 1)
+
+    @property
+    def media_upload_concurrency(self) -> int:
+        return self.config.get('media_upload_concurrency', 1)
+
+    @property
+    def log_media_filter_details(self) -> bool:
+        return self.config.get('log_media_filter_details', False)
+
+    @property
+    def fetch_retry_attempts(self) -> int:
+        return self.config.get('fetch_retry_attempts', 3)
+
+    @property
+    def fetch_retry_delay(self) -> int:
+        return self.config.get('fetch_retry_delay', 3)
+
+    @property
+    def fetch_worker_concurrency(self) -> int:
+        return self.config.get('fetch_worker_concurrency', 2)
     
     def setup_logging(self):
         """设置日志配置"""

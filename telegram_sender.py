@@ -6,9 +6,9 @@ import aiofiles
 import logging
 import re
 import html
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Set
 from pathlib import Path
-from telegram import Bot, InputMediaPhoto, InputMediaVideo, InputMediaAnimation, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Bot, InputMediaPhoto, InputMediaVideo, InputMediaAnimation, InputMediaDocument, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 from telegram.error import TelegramError, BadRequest, TimedOut, NetworkError, RetryAfter
 import httpx
@@ -29,6 +29,7 @@ class TelegramSender:
 
         # 创建自定义的HTTP请求配置
         telegram_config = getattr(config, 'telegram_config', {})
+        self.request_timeout = getattr(config, 'request_timeout', 60)
 
         # 获取代理配置 - 但自建Bot API不使用代理
         proxy_url = None
@@ -46,6 +47,17 @@ class TelegramSender:
             'connect_timeout': telegram_config.get('connect_timeout', 30),
             'connection_pool_size': telegram_config.get('pool_size', 20)
         }
+
+        if config.use_local_bot_api:
+            # 大文件上传需要更长的超时时间
+            if request_kwargs['read_timeout'] < 300:
+                logger.info("自建Bot API启用，提升 read_timeout 至 300s 以支持大文件上传")
+                request_kwargs['read_timeout'] = 300
+            if request_kwargs['write_timeout'] < 300:
+                logger.info("自建Bot API启用，提升 write_timeout 至 300s 以支持大文件上传")
+                request_kwargs['write_timeout'] = 300
+            if request_kwargs['pool_timeout'] < 300:
+                request_kwargs['pool_timeout'] = 300
 
         if proxy_url:
             request_kwargs['proxy'] = proxy_url
@@ -100,6 +112,11 @@ class TelegramSender:
         else:
             self.media_manager = None
             logger.info("⚠️ 智能视频下载未启用")
+
+        upload_concurrency = getattr(config, 'media_upload_concurrency', 1)
+        self._upload_semaphore = asyncio.Semaphore(max(1, upload_concurrency))
+        self._pending_upload_tasks: Set[asyncio.Task] = set()
+        logger.info("后台视频上传并发限制: %s", max(1, upload_concurrency))
     
 
     def auto_detect_proxy(self):
@@ -138,7 +155,7 @@ class TelegramSender:
     async def _retry_on_network_error(self, func, *args, **kwargs):
         """网络错误重试装饰器"""
         last_error = None
-        
+
         for attempt in range(self.retry_attempts):
             try:
                 result = await func(*args, **kwargs)
@@ -197,6 +214,23 @@ class TelegramSender:
         if gap > 0:
             await asyncio.sleep(gap)
         self._last_sent_at[chat_id] = time.monotonic()
+
+    def _track_background_task(self, task: asyncio.Task):
+        """记录后台任务，方便统一等待"""
+        self._pending_upload_tasks.add(task)
+        logger.debug("后台上传任务登记，当前待处理: %d", len(self._pending_upload_tasks))
+
+        def _cleanup(fut: asyncio.Task):
+            self._pending_upload_tasks.discard(fut)
+            if fut.cancelled():
+                return
+            exc = fut.exception()
+            if exc:
+                logger.error(f"后台视频上传任务失败: {exc}")
+            else:
+                logger.debug("后台上传任务完成，剩余: %d", len(self._pending_upload_tasks))
+
+        task.add_done_callback(_cleanup)
     
     def _escape_markdown(self, text: str) -> str:
         """转义Markdown特殊字符"""
@@ -409,7 +443,9 @@ class TelegramSender:
                     video=videos[0]['url'],
                     caption=escaped_message,
                     parse_mode=ParseMode.HTML,
-                    reply_markup=reply_markup
+                    reply_markup=reply_markup,
+                    read_timeout=self.request_timeout,
+                    write_timeout=self.request_timeout
                 )
                 return
             except Exception as e:
@@ -501,6 +537,18 @@ class TelegramSender:
                     logger.error(f"发送媒体组失败: {e}")
 
                 # 降级为单独发送，必须确保成功
+                group_success = await self._send_media_group_with_local_files(
+                    chat_id,
+                    message,
+                    escaped_message,
+                    media_list,
+                    filtered_photos,
+                    videos,
+                    reply_markup
+                )
+                if group_success:
+                    return
+
                 success = await self._send_media_individually_with_fallback(chat_id, message, media_list, reply_markup)
                 if not success:
                     # 最终保底：发送视频链接
@@ -585,19 +633,16 @@ class TelegramSender:
                         logger.info("视频标记为智能下载模式，先尝试下载并发送")
 
                         if self.media_manager:
-                            try:
-                                success = await self._send_video_with_smart_download(
-                                    chat_id,
-                                    media['url'],
-                                    escaped_caption,
-                                    media.get('thumbnail')
-                                )
-                                if success:
-                                    message_sent = True
-                                    continue
-                                logger.warning("智能下载未成功发送，将尝试回退方案")
-                            except Exception as download_error:
-                                logger.error(f"智能下载失败: {download_error}")
+                            scheduled = await self._send_video_with_smart_download(
+                                chat_id,
+                                media,
+                                escaped_caption,
+                                reply_markup
+                            )
+                            if scheduled:
+                                message_sent = True
+                                continue
+                            logger.warning("智能下载任务未能调度，将尝试回退方案")
                         else:
                             logger.warning("视频需要智能下载，但下载器未启用，将使用回退方案")
 
@@ -613,22 +658,24 @@ class TelegramSender:
                             chat_id=chat_id,
                             video=media['url'],
                             caption=escaped_caption,
-                            parse_mode=ParseMode.HTML
+                            parse_mode=ParseMode.HTML,
+                            read_timeout=self.request_timeout,
+                            write_timeout=self.request_timeout
                         )
                         message_sent = True
                     except Exception as e:
                         logger.warning(f"视频直传失败: {e}")
 
                         if self.media_manager:
-                            try:
-                                success = await self._send_video_with_smart_download(
-                                    chat_id, media['url'], escaped_caption, media.get('thumbnail')
-                                )
-                                if success:
-                                    message_sent = True
-                                    continue
-                            except Exception as download_error:
-                                logger.error(f"智能下载失败: {download_error}")
+                            scheduled = await self._send_video_with_smart_download(
+                                chat_id,
+                                media,
+                                escaped_caption,
+                                reply_markup
+                            )
+                            if scheduled:
+                                message_sent = True
+                                continue
 
                         fallback_reason = media.get('fallback_reason') or '视频直传失败'
                         logger.warning(f"降级为链接模式: {fallback_reason}")
@@ -667,6 +714,39 @@ class TelegramSender:
         
         # 返回发送结果
         return message_sent
+
+    async def _send_media_group_with_local_files(
+        self,
+        chat_id: str,
+        message: str,
+        escaped_message: str,
+        media_list: List[Dict],
+        filtered_photos: List[Dict],
+        videos: List[Dict],
+        reply_markup=None,
+    ) -> bool:
+        """调度媒体组下载与上传，保持原有排版"""
+        if not self.media_manager:
+            return False
+
+        try:
+            task = asyncio.create_task(
+                self._process_media_group_and_upload(
+                    chat_id=chat_id,
+                    message=message,
+                    escaped_message=escaped_message,
+                    media_list=media_list,
+                    filtered_photos=filtered_photos,
+                    videos=videos,
+                    reply_markup=reply_markup,
+                )
+            )
+            self._track_background_task(task)
+            logger.info("📦 媒体组已提交后台上传任务 (照片:%d, 视频:%d)", len(filtered_photos), len(videos))
+            return True
+        except Exception as err:
+            logger.error(f"调度媒体组上传失败: {err}")
+            return False
 
     async def _send_video_link_fallback(self, chat_id: str, media: Dict, escaped_caption: Optional[str]) -> bool:
         """将视频降级为带按钮的链接发送"""
@@ -708,7 +788,7 @@ class TelegramSender:
     async def _send_media_individually(self, chat_id: str, message: str, media_list: List[Dict], reply_markup=None):
         """单独发送每个媒体文件（保留原方法兼容性）"""
         return await self._send_media_individually_with_fallback(chat_id, message, media_list, reply_markup)
-    
+
     async def _send_media_as_links_fallback(self, chat_id: str, message: str, media_list: List[Dict], reply_markup=None):
         """最终保底方案：将所有媒体转为链接发送，确保内容能够送达"""
         try:
@@ -955,91 +1035,83 @@ class TelegramSender:
     async def _send_video_with_smart_download(
         self,
         chat_id: str,
-        video_url: str,
-        caption: Optional[str] = None,
-        thumbnail_url: Optional[str] = None
+        media: Dict,
+        escaped_caption: Optional[str] = None,
+        reply_markup=None
     ) -> bool:
-        """通过后台媒体处理器下载并发送大视频"""
+        """调度智能下载任务并异步上传大视频"""
 
         if not self.media_manager:
             logger.warning("媒体处理器未启用")
             return False
 
-        logger.info("📥 提交媒体处理任务: %s", video_url)
-        enable_compression = not self.config.use_local_bot_api
-        result = await self.media_manager.submit(
-            video_url=video_url,
-            thumbnail_url=thumbnail_url,
-            max_video_size=self.MAX_VIDEO_SIZE,
-            enable_compression=enable_compression,
-        )
-
-        if not result.success or not result.data:
-            logger.error(f"媒体处理失败: {result.error}")
+        video_url = media.get('url')
+        if not video_url:
+            logger.error("智能下载任务缺少视频URL")
             return False
 
-        prepared: PreparedVideo = result.data
-        cleanup_paths = set(prepared.cleanup_files)
+        task = asyncio.create_task(
+            self._process_and_upload_video(
+                chat_id=chat_id,
+                video_url=video_url,
+                escaped_caption=escaped_caption,
+                thumbnail_url=media.get('thumbnail'),
+                media=media,
+                reply_markup=reply_markup,
+            )
+        )
+        self._track_background_task(task)
+        return True
 
-        async def _send_video_file():
-            with ExitStack() as stack:
-                video_file = stack.enter_context(open(prepared.video_path, 'rb'))
-                thumbnail_file = None
-                if prepared.thumbnail_path and Path(prepared.thumbnail_path).exists():
-                    thumbnail_file = stack.enter_context(open(prepared.thumbnail_path, 'rb'))
-                    if not getattr(thumbnail_file, 'name', None):
-                        thumbnail_file.name = Path(prepared.thumbnail_path).name
-                await self._retry_on_network_error(
-                    self.bot.send_video,
-                    chat_id=chat_id,
-                    video=video_file,
-                    caption=caption,
-                    parse_mode=ParseMode.HTML,
-                    duration=prepared.duration,
-                    width=prepared.width,
-                    height=prepared.height,
-                    supports_streaming=True,
-                    thumbnail=thumbnail_file,
-                )
-
-        async def _send_document_file():
-            with ExitStack() as stack:
-                video_file = stack.enter_context(open(prepared.video_path, 'rb'))
-                thumbnail_file = None
-                if prepared.thumbnail_path and Path(prepared.thumbnail_path).exists():
-                    thumbnail_file = stack.enter_context(open(prepared.thumbnail_path, 'rb'))
-                    if not getattr(thumbnail_file, 'name', None):
-                        thumbnail_file.name = Path(prepared.thumbnail_path).name
-                await self._retry_on_network_error(
-                    self.bot.send_document,
-                    chat_id=chat_id,
-                    document=video_file,
-                    caption=caption,
-                    parse_mode=ParseMode.HTML,
-                    thumbnail=thumbnail_file,
-                )
+    async def _process_and_upload_video(
+        self,
+        chat_id: str,
+        video_url: str,
+        escaped_caption: Optional[str],
+        thumbnail_url: Optional[str],
+        media: Dict,
+        reply_markup=None,
+    ) -> bool:
+        logger.info("📥 提交媒体处理任务: %s", video_url)
+        enable_compression = not self.config.use_local_bot_api
+        cleanup_paths = set()
 
         try:
-            if prepared.send_as_document:
-                await _send_document_file()
-                logger.info("✅ 视频发送成功（文档模式回退）")
+            result = await self.media_manager.submit(
+                video_url=video_url,
+                thumbnail_url=thumbnail_url,
+                max_video_size=self.MAX_VIDEO_SIZE,
+                enable_compression=enable_compression,
+            )
+
+            if not result.success or not result.data:
+                logger.error(f"媒体处理失败: {result.error}")
+                await self._send_video_link_fallback(chat_id, media, escaped_caption)
+                return False
+
+            prepared = result.data
+            cleanup_paths.update(prepared.cleanup_files)
+            logger.info("✅ 媒体处理完成，准备上传: %s", prepared.video_path)
+
+            success = await self._upload_prepared_video(
+                chat_id=chat_id,
+                prepared=prepared,
+                escaped_caption=escaped_caption,
+                reply_markup=reply_markup,
+            )
+
+            if success:
                 return True
 
-            try:
-                await _send_video_file()
-                logger.info("✅ 视频发送成功（智能下载模式）")
-                return True
-            except Exception as send_error:
-                error_text = str(send_error).lower()
-                if "request entity too large" in error_text or "file is too big" in error_text:
-                    logger.warning("send_video 返回文件过大，改用 send_document 方式上传")
-                    await _send_document_file()
-                    logger.info("✅ 视频发送成功（文档模式回退）")
-                    return True
-                raise
+            await self._send_video_link_fallback(chat_id, media, escaped_caption)
+            return False
 
         except Exception as e:
             logger.error(f"智能视频发送失败: {e}")
+            try:
+                await self._send_video_link_fallback(chat_id, media, escaped_caption)
+            except Exception as fallback_err:
+                logger.error(f"视频链接回退发送失败: {fallback_err}")
             return False
 
         finally:
@@ -1052,10 +1124,271 @@ class TelegramSender:
                         except Exception as cleanup_err:
                             logger.warning(f"清理临时文件失败: {cleanup_err}")
 
+    async def _process_media_group_and_upload(
+        self,
+        chat_id: str,
+        message: str,
+        escaped_message: str,
+        media_list: List[Dict],
+        filtered_photos: List[Dict],
+        videos: List[Dict],
+        reply_markup=None,
+    ) -> bool:
+        enable_compression = not self.config.use_local_bot_api
+        cleanup_paths: Set[Path] = set()
+        prepared_videos: List[PreparedVideo] = []
+
+        try:
+            video_slots = max(0, self.MAX_MEDIA_GROUP_SIZE - len(filtered_photos))
+            for video in videos[:video_slots]:
+                result = await self.media_manager.submit(
+                    video_url=video['url'],
+                    thumbnail_url=video.get('thumbnail'),
+                    max_video_size=self.MAX_VIDEO_SIZE,
+                    enable_compression=enable_compression,
+                )
+                if not result.success or not result.data:
+                    raise RuntimeError(result.error or "未知错误")
+                prepared_videos.append(result.data)
+                cleanup_paths.update(result.data.cleanup_files)
+                logger.info("✅ 媒体组视频处理完成: %s", result.data.video_path)
+
+            success = await self._upload_media_group(
+                chat_id=chat_id,
+                escaped_message=escaped_message,
+                filtered_photos=filtered_photos,
+                prepared_videos=prepared_videos,
+                reply_markup=reply_markup,
+            )
+
+            if success:
+                return True
+
+            raise RuntimeError("上传媒体组失败")
+
+        except Exception as group_error:
+            logger.error(f"本地媒体组发送失败: {group_error}")
+            try:
+                success = await self._send_media_individually_with_fallback(chat_id, message, media_list, reply_markup)
+                if success:
+                    logger.info("✅ 媒体组回退为逐条发送成功")
+                    return True
+            except Exception as individual_err:
+                logger.error(f"媒体组回退到单条发送失败: {individual_err}")
+
+            try:
+                success_links = await self._send_media_as_links_fallback(chat_id, message, media_list, reply_markup)
+                if success_links:
+                    logger.info("✅ 媒体组回退为链接发送成功")
+                    return True
+            except Exception as links_err:
+                logger.error(f"媒体组回退为链接失败: {links_err}")
+
+            return False
+
+        finally:
+            if self.config.auto_cleanup_downloads:
+                for path in cleanup_paths:
+                    if path and Path(path).exists():
+                        try:
+                            Path(path).unlink()
+                            logger.debug(f"已清理媒体组临时文件: {Path(path).name}")
+                        except Exception as cleanup_err:
+                            logger.warning(f"清理媒体组临时文件失败: {cleanup_err}")
+
+    async def _upload_media_group(
+        self,
+        chat_id: str,
+        escaped_message: str,
+        filtered_photos: List[Dict],
+        prepared_videos: List[PreparedVideo],
+        reply_markup=None,
+    ) -> bool:
+        async with self._upload_semaphore:
+            await self._throttle_chat(chat_id)
+
+            with ExitStack() as stack:
+                media_group = []
+                caption_assigned = False
+
+                for photo in filtered_photos[:self.MAX_MEDIA_GROUP_SIZE]:
+                    try:
+                        caption = escaped_message if not caption_assigned else None
+                        if photo.get('type') == 'document':
+                            media_group.append(
+                                InputMediaDocument(
+                                    media=photo['url'],
+                                    caption=caption,
+                                    parse_mode=ParseMode.HTML
+                                )
+                            )
+                        else:
+                            media_group.append(
+                                InputMediaPhoto(
+                                    media=photo['url'],
+                                    caption=caption,
+                                    parse_mode=ParseMode.HTML
+                                )
+                            )
+                        if caption and not caption_assigned:
+                            caption_assigned = True
+                    except Exception as photo_err:
+                        logger.warning(f"媒体组添加图片失败: {photo_err}")
+
+                remaining_slots = self.MAX_MEDIA_GROUP_SIZE - len(media_group)
+
+                for prepared in prepared_videos[:remaining_slots]:
+                    video_file = stack.enter_context(open(prepared.video_path, 'rb'))
+                    thumbnail_file = None
+                    if prepared.thumbnail_path and Path(prepared.thumbnail_path).exists():
+                        thumbnail_file = stack.enter_context(open(prepared.thumbnail_path, 'rb'))
+                        if not getattr(thumbnail_file, 'name', None):
+                            thumbnail_file.name = Path(prepared.thumbnail_path).name
+
+                    caption = escaped_message if not caption_assigned else None
+
+                    if prepared.send_as_document:
+                        media_group.append(
+                            InputMediaDocument(
+                                media=video_file,
+                                caption=caption,
+                                parse_mode=ParseMode.HTML
+                            )
+                        )
+                    else:
+                        media_group.append(
+                            InputMediaVideo(
+                                media=video_file,
+                                caption=caption,
+                                parse_mode=ParseMode.HTML,
+                                duration=prepared.duration,
+                                width=prepared.width,
+                                height=prepared.height,
+                                supports_streaming=True,
+                                thumbnail=thumbnail_file
+                            )
+                        )
+
+                    if caption and not caption_assigned:
+                        caption_assigned = True
+
+                if not media_group:
+                    raise RuntimeError("媒体组为空")
+
+                await self._retry_on_network_error(
+                    self.bot.send_media_group,
+                    chat_id=chat_id,
+                    media=media_group,
+                    read_timeout=self.request_timeout,
+                    write_timeout=self.request_timeout
+                )
+
+            if reply_markup:
+                await self._retry_on_network_error(
+                    self.bot.send_message,
+                    chat_id=chat_id,
+                    text=escaped_message,
+                    reply_markup=reply_markup,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True
+                )
+
+            logger.info("✅ 媒体组发送成功（本地上传）")
+            return True
+
+    async def _upload_prepared_video(
+        self,
+        chat_id: str,
+        prepared: PreparedVideo,
+        escaped_caption: Optional[str],
+        reply_markup=None,
+    ) -> bool:
+        async with self._upload_semaphore:
+            async def send_video():
+                await self._throttle_chat(chat_id)
+                with ExitStack() as stack:
+                    video_file = stack.enter_context(open(prepared.video_path, 'rb'))
+                    thumbnail_file = None
+                    if prepared.thumbnail_path and Path(prepared.thumbnail_path).exists():
+                        thumbnail_file = stack.enter_context(open(prepared.thumbnail_path, 'rb'))
+                        if not getattr(thumbnail_file, 'name', None):
+                            thumbnail_file.name = Path(prepared.thumbnail_path).name
+                    await self._retry_on_network_error(
+                        self.bot.send_video,
+                        chat_id=chat_id,
+                        video=video_file,
+                        caption=escaped_caption,
+                        parse_mode=ParseMode.HTML,
+                        duration=prepared.duration,
+                        width=prepared.width,
+                        height=prepared.height,
+                        supports_streaming=True,
+                        thumbnail=thumbnail_file,
+                        reply_markup=reply_markup,
+                        read_timeout=self.request_timeout,
+                        write_timeout=self.request_timeout,
+                    )
+
+            async def send_document():
+                await self._throttle_chat(chat_id)
+                with ExitStack() as stack:
+                    video_file = stack.enter_context(open(prepared.video_path, 'rb'))
+                    thumbnail_file = None
+                    if prepared.thumbnail_path and Path(prepared.thumbnail_path).exists():
+                        thumbnail_file = stack.enter_context(open(prepared.thumbnail_path, 'rb'))
+                        if not getattr(thumbnail_file, 'name', None):
+                            thumbnail_file.name = Path(prepared.thumbnail_path).name
+                    await self._retry_on_network_error(
+                        self.bot.send_document,
+                        chat_id=chat_id,
+                        document=video_file,
+                        caption=escaped_caption,
+                        parse_mode=ParseMode.HTML,
+                        thumbnail=thumbnail_file,
+                        reply_markup=reply_markup,
+                        read_timeout=self.request_timeout,
+                        write_timeout=self.request_timeout,
+                    )
+
+            try:
+                if prepared.send_as_document:
+                    await send_document()
+                    logger.info("✅ 视频发送成功（文档模式回退）")
+                    return True
+
+                try:
+                    await send_video()
+                    logger.info("✅ 视频发送成功（智能下载模式）")
+                    return True
+                except Exception as send_error:
+                    error_text = str(send_error).lower()
+                    if "request entity too large" in error_text or "file is too big" in error_text or prepared.send_as_document:
+                        logger.warning("send_video 返回文件过大，改用 send_document 方式上传")
+                        await send_document()
+                        logger.info("✅ 视频发送成功（文档模式回退）")
+                        return True
+                    raise
+
+            except Exception as e:
+                logger.error(f"本地视频上传失败: {e}")
+                return False
+
+    async def flush_pending_uploads(self):
+        if not self._pending_upload_tasks:
+            logger.debug("无后台上传任务待处理")
+            return
+        tasks = list(self._pending_upload_tasks)
+        logger.info("等待后台上传任务完成，总计: %d", len(tasks))
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for task in tasks:
+            self._pending_upload_tasks.discard(task)
+        logger.info("后台上传任务已全部完成")
+
     async def shutdown(self):
         """关闭媒体处理相关资源"""
+        await self.flush_pending_uploads()
+        if self.media_manager:
+            await self.media_manager.stop()
         if self.session:
             await self.session.close()
             self.session = None
-        if self.media_manager:
-            await self.media_manager.stop()
