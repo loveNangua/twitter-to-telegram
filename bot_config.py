@@ -14,6 +14,9 @@ class BotConfig:
         'bot_token': 'YOUR_BOT_TOKEN_HERE',
         'admin_ids': [],  # 管理员ID列表
         
+        # Twitter API 配置
+        'twitter_api_url': 'http://188.239.16.232:1200/sotwe/user',  # RSS Hub API 基础 URL
+        
         # 订阅和推送配置
         'check_interval': 3600,  # 检查间隔（秒）- 1小时
         'dynamic_polling': {  # 动态轮询配置
@@ -204,6 +207,10 @@ class BotConfig:
     @property
     def bot_token(self) -> str:
         return self.config.get('bot_token', '')
+    
+    @property
+    def twitter_api_url(self) -> str:
+        return self.config.get('twitter_api_url', 'http://188.239.16.232:1200/sotwe/user')
     
     @property
     def cf_worker_url(self) -> str:

@@ -145,13 +145,13 @@ class BotManager:
             if self.bot:
                 await self.bot.stop()
             
-            # 关闭浏览器
-            try:
-                from CFScraper import CFScraper
-                CFScraper.shutdown()
-                logger.info("浏览器已关闭")
-            except Exception as e:
-                logger.warning(f"关闭浏览器时出错: {e}")
+            # 关闭 HTTP session
+            if hasattr(self.twitter_fetcher, 'session') and self.twitter_fetcher.session:
+                try:
+                    await self.twitter_fetcher.session.close()
+                    logger.info("HTTP session 已关闭")
+                except Exception as e:
+                    logger.warning(f"关闭 HTTP session 时出错: {e}")
             
             logger.info("Bot已安全停止")
             

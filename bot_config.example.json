@@ -4,6 +4,8 @@
   "bot_token": "6421092924:AAGAMku_2vJwdQQ1giq4EMZ_RFG7ELsgWuY",
   "admin_ids": [1844098478],
   
+  "twitter_api_url": "http://188.239.16.232:1200/sotwe/user",
+  
   "check_interval": 3600,
   "dynamic_polling": {
     "enabled": false,
@@ -14,6 +16,7 @@
   },
   "max_concurrent_fetches": 10,
   "rate_limit_delay": 1.0,
+  "api_request_delay": 0.5,
   "immediate_fetch_on_subscribe": true,
   
   "max_video_size_mb": 50,

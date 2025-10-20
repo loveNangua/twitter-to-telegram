@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(sqlite3:*)",
+      "Bash(cat:*)",
+      "WebFetch(domain:github.com)",
+      "Read(//Users/jiangzeyi/projects/TwitterMediaHarvest/**)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(git checkout:*)",
+      "Bash(python:*)",
+      "Bash(rm:*)",
+      "Bash(chmod:*)"
+    ],
+    "deny": [],
+    "ask": []
+  }
+}

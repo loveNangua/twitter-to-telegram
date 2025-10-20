@@ -473,12 +473,20 @@ class TwitterToTelegramConverter:
         parts = []
 
         # 1. 用户名（使用 #用户名 格式）
-        display_name = self._clean_markdown_chars(parsed['username']) if parsed['username'] else 'Unknown'
+        # 获取用户名，优先使用 parsed['username']，否则从 user 字段获取
+        username = parsed.get('username')
+        if not username and 'user' in parsed and isinstance(parsed['user'], dict):
+            username = parsed['user'].get('screenName')
+        
+        display_name = self._clean_markdown_chars(username) if username else 'Unknown'
+        
+        # 如果是转推，格式：#转推者 #原作者
         if parsed['is_retweet'] and parsed.get('retweeter'):
             retweeter = self._clean_markdown_chars(parsed['retweeter'])
-            first_line = f"#{retweeter} 🔁 @{display_name}"
+            first_line = f"#{retweeter} #{display_name}"
         else:
             first_line = f"#{display_name}"
+        
         if parsed['is_reply']:
             first_line += " 💬"
         parts.append(first_line)

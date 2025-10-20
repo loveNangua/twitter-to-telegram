@@ -1,0 +1,187 @@
+-- 重置cache数据库到基准时间点: 2025-10-11 00:30:00
+-- 这样bot会从这个时间点之后开始获取新推文
+
+BEGIN TRANSACTION;
+
+-- 计算2025-10-11 00:30:00的Unix时间戳（秒），然后转换为毫秒
+-- SQLite的strftime返回秒，需要乘以1000得到毫秒
+-- 2025-10-11 00:30:00 = 1760154600秒 = 1760154600000毫秒
+
+-- 更新所有现有用户的状态
+UPDATE tweet_state
+SET
+    last_timestamp = CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000,
+    sliding_window = '[]',
+    last_updated = '2025-10-11T00:30:00'
+WHERE 1=1;
+
+-- 为所有订阅用户创建cache记录（如果不存在）
+INSERT OR IGNORE INTO tweet_state (username, last_timestamp, sliding_window, sliding_window_size, last_updated)
+VALUES
+('1745001337s', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('2009lostangel', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('44xxee', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('8hmt0dhh8113557', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('minisea_', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('aiyana2131', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('amtisnon', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('anwenwlq', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('aw937654', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('ayidaren_s', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('baileys_233', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('bajiu111', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('bbwwoai', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('bohessssom', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('buyusssnew', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('bz87yyds', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('cc_cccc_ccccc', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('ccc26835443', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('ccl2470', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('cmtt25116', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('condomasy', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('dadadadadage', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('dick36810cnm', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('domluluss', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('ed___z', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('efaq_js', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('familywhoknows', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('fan_suiw', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('fancylostlee', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('fanqie000032', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('fffxxxhhh3', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('futouuu', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('ga13113', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('gebixiaowangby', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('glutiyyy77014', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('guanguanqwq', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('hachinim88', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('haiyuelaoshi', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('heiheiguai121', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('hutao0925', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('i_got_censored', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('istian021010', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('jiaozidawa56262', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('jing552500', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('jingggggyu', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('jumaono', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('kaiisee__', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('kangaspinancy', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('kanielkkzzan', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('kaya_6677', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('kjj52156837', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('kkiiiovo', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('kkoioll', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('leslieoun', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('lilaoshi4i', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('lilimo777', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('lilithba1', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('lindong168', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('linzhong_s', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('liuxiaoyu890981', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('lll928649396669', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('luyi1_s', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('lyy19990616', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('mamaiiiis', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('maojiangzis', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('masuyo_s', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('meijiujiu999', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('mimidamnhot', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('mimo_yanna', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('minusdomo3o', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('molishang17', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('naofu001', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('nellyssss23', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('noone1oveme', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('patronus_1', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('pudding_52011', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('pure9977', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('qingyu030', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('queen_daralis', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('qwqtati', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('qyc123kn', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('ranrans6123', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('rutangaaa', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('sh3416417587609', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('shenran778', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('shubai79795185', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('shuigongzhus', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('shuusshuuu', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('shyuu_ii', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('spnipple_nie', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('sui_li7641', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('suumumumu', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('swirls4947952', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('syfq1995', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('sysysy70899354', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('talitaviro', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('tangyuansama_', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('taurus56365129', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('tngtng162441', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('u47wx', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('vvshiweiwei', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('wind_404', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('xianer0803', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('xiangrikui_s88', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('xiangwoqiurao', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('xiaoyangyiren', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('xingxing0089', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('xixi_0801_', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('xizaoniuniu20', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('xlove1120', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('xmlsdrj', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('xssccgre', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('xuan040221', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('xuanersss', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('xuanx0711', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('xuxiran3', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('xyy98857s', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yan562528', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yananya18y', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yangshaochi2', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yaobiaoaiya', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yaui_uu', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yee_4d', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yennefer_sz', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('youzishupian', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yuanzhang01', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yuewei2022', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yunyidatm', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yuuu9998', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yuyuyu584098423', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yy61241053', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yy704016471', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yy_yyy12', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yyc1183417', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yyoct18', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yyqx110823', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('yzwj999', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('zapa2brcbsygnae', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('zh_2580', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('zhaoyan314', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('zhongerxiapshe', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('zhu1856035', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('zy021007', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('zzjjtti', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00'),
+('zznosyy', CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000, '[]', 100, '2025-10-11T00:30:00');
+
+-- 确保所有记录都统一更新
+UPDATE tweet_state
+SET
+    last_timestamp = CAST(strftime('%s', '2025-10-11 00:30:00') AS INTEGER) * 1000,
+    sliding_window = '[]',
+    last_updated = '2025-10-11T00:30:00';
+
+COMMIT;
+
+-- 验证更新结果
+SELECT
+    COUNT(*) as total_users,
+    COUNT(DISTINCT last_timestamp) as unique_timestamps,
+    MAX(last_timestamp) as max_timestamp,
+    MIN(last_timestamp) as min_timestamp
+FROM tweet_state;
+
+-- 显示前5个用户的状态
+SELECT username, last_timestamp, sliding_window, last_updated
+FROM tweet_state
+LIMIT 5;

@@ -3,11 +3,11 @@ import json
 import logging
 import random
 import time
+import aiohttp
 from typing import Dict, List, Optional, Set
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from CFScraper import CFScraper
 from subscription_manager import SubscriptionManager
 from bot_config import BotConfig
 
@@ -225,12 +225,13 @@ class TweetCache:
             else:
                 state = UserTweetState(username, sliding_window_size)
                 self.user_states[username] = state
-                # 立即持久化一份
+                # 写入数据库但不提交，由外部事务控制
                 cur.execute(
                     "INSERT OR REPLACE INTO tweet_state(username, last_timestamp, sliding_window, sliding_window_size, last_updated) VALUES (?, ?, ?, ?, ?)",
                     (username, state.last_timestamp, json.dumps(state.sliding_window), state.sliding_window_size, state.last_updated)
                 )
-                self.conn.commit()
+                # 不在这里提交，由全局事务控制
+                # self.conn.commit()  # 已移除：避免破坏全局事务
             return self.user_states[username]
         
         # JSON 后端：尝试从文件中重新加载
@@ -333,8 +334,8 @@ class TwitterFetcher:
     
     def __init__(self, config: BotConfig):
         self.config = config
-        # 使用配置初始化CFScraper，使其共享浏览器和插件配置
-        self.scraper = CFScraper(config=config)
+        # API 基础 URL（使用 RSS Hub）
+        self.api_base_url = config.twitter_api_url
         self.cache = TweetCache(
             cache_file=config.tweet_cache_file,
             max_users=config.max_cache_users
@@ -347,6 +348,60 @@ class TwitterFetcher:
             'new_tweets_found': 0,
             'last_run': None
         }
+        # 创建共享的 HTTP session
+        self.session: Optional[aiohttp.ClientSession] = None
+    
+    async def _ensure_session(self):
+        """确保 HTTP session 已创建"""
+        if self.session is None or self.session.closed:
+            timeout = aiohttp.ClientTimeout(total=30)
+            self.session = aiohttp.ClientSession(timeout=timeout)
+    
+    async def _fetch_user_json(self, username: str) -> Optional[Dict]:
+        """
+        从 RSS Hub API 获取用户推文的 JSON 数据
+        
+        Args:
+            username: Twitter 用户名
+            
+        Returns:
+            JSON 数据字典，失败返回 None
+        """
+        try:
+            await self._ensure_session()
+            
+            # 构建 API URL
+            url = f"{self.api_base_url}/{username}?format=json"
+            
+            logger.debug(f"正在从 API 获取 @{username} 的数据: {url}")
+            
+            async with self.session.get(url) as response:
+                if response.status == 404:
+                    logger.warning(f"用户 @{username} 不存在（404）")
+                    raise UserNotFoundError(username)
+                
+                if response.status != 200:
+                    logger.error(f"API 请求失败，状态码: {response.status}")
+                    return None
+                
+                data = await response.json()
+                
+                # 检查返回数据是否有效
+                if not isinstance(data, dict):
+                    logger.error(f"API 返回的数据格式无效")
+                    return None
+                
+                # 检查是否有推文数据
+                items = data.get('items', [])
+                logger.info(f"从 API 获取到 @{username} 的 {len(items)} 条推文")
+                
+                return data
+                
+        except UserNotFoundError:
+            raise
+        except Exception as e:
+            logger.error(f"获取 @{username} 的 JSON 数据失败: {e}")
+            return None
     
     async def fetch_user_tweets(self, username: str, get_all_for_new_user: bool = False) -> List[Dict]:
         """
@@ -362,26 +417,13 @@ class TwitterFetcher:
         try:
             self.fetch_stats['total_fetches'] += 1
             
-            # 使用CFScraper获取数据
+            # 使用 API 获取数据
             if get_all_for_new_user:
                 logger.info(f"开始获取 @{username} 的全部推文（新用户）")
             else:
                 logger.debug(f"开始获取 @{username} 的推文")
-            json_data = self.scraper.fetch_user(username)
-
-            # 检测账号不存在/无法解析的错误响应
-            if isinstance(json_data, dict):
-                msg = str(json_data.get('message', '')).lower()
-                code = str(json_data.get('code', '')).upper()
-                status = json_data.get('statusCode')
-                not_found_patterns = [
-                    'userid not found',
-                    'user not found',
-                    f'user: {username.lower()}'
-                ]
-                if status == 404 and code == 'TWREQ_ERROR' and any(p in msg for p in not_found_patterns):
-                    # 抛出特定异常给上层调度器处理（移除订阅并通知）
-                    raise UserNotFoundError(username)
+            
+            json_data = await self._fetch_user_json(username)
             
             if not json_data:
                 logger.warning(f"未获取到 @{username} 的数据")
@@ -404,6 +446,8 @@ class TwitterFetcher:
             self.fetch_stats['successful_fetches'] += 1
             return filtered_tweets
             
+        except UserNotFoundError:
+            raise
         except Exception as e:
             logger.error(f"获取 @{username} 推文失败: {e}")
             self.fetch_stats['failed_fetches'] += 1
@@ -415,7 +459,7 @@ class TwitterFetcher:
         seen_ids = set()  # 用于去重的推文ID集合
         
         try:
-            # 根据CFScraper返回的数据结构解析
+            # 根据返回的数据结构解析
             if isinstance(json_data, dict):
                 if 'data' in json_data and isinstance(json_data['data'], list):
                     # 解析主推文列表
@@ -617,14 +661,15 @@ class TwitterFetcher:
             # 更新最新时间戳
             latest_timestamp = max(self._extract_timestamp(tweet) for tweet in content_filtered_tweets)
             user_state.update_timestamp(latest_timestamp)
-            # SQLite 后端时，及时持久化
+            # SQLite 后端时，写入数据库但不提交
             if self.cache.use_sqlite:
                 cur = self.cache.conn.cursor()
                 cur.execute(
                     "INSERT OR REPLACE INTO tweet_state(username, last_timestamp, sliding_window, sliding_window_size, last_updated) VALUES (?, ?, ?, ?, ?)",
                     (username.lower(), user_state.last_timestamp, json.dumps(user_state.sliding_window), user_state.sliding_window_size, user_state.last_updated)
                 )
-                self.cache.conn.commit()
+                # 不在这里提交，由全局事务控制
+                # self.cache.conn.commit()  # 已移除：避免破坏全局事务
         
         # 步骤7: 排序输出 - 按createdAt时间戳升序排列
         content_filtered_tweets.sort(key=lambda t: self._extract_timestamp(t))
@@ -860,8 +905,10 @@ class TwitterFetcher:
                             if delay > 0:
                                 await asyncio.sleep(delay)
                         continue
-                # 添加延迟避免过于频繁的请求
-                # 发送限速已在 TelegramSender 内按 chat 控制，这里不再额外延迟
+                # 添加延迟避免 API 被限流（503 错误）
+                request_delay = getattr(self.config, 'api_request_delay', 0.5)
+                if request_delay > 0:
+                    await asyncio.sleep(request_delay)
 
         # 创建任务
         tasks = [fetch_single_user(username) for username in usernames]
@@ -1069,7 +1116,8 @@ class TweetScheduler:
             logger.error(f"定时用户检查时发生错误: {e}")
     
     async def check_regular_users(self):
-        """检查所有订阅用户。使用细粒度事务降低SQLite锁定时间"""
+        """检查所有订阅用户。处理完所有用户后统一提交事务"""
+        transaction_started = False
         try:
             # 获取所有被订阅的用户
             all_users = self.subscription_manager.get_all_subscribed_users()
@@ -1084,6 +1132,19 @@ class TweetScheduler:
 
             # 更新统计信息
             self.twitter_fetcher.fetch_stats['last_run'] = datetime.now().isoformat()
+
+            # 开启全局事务
+            if self.twitter_fetcher.cache.use_sqlite:
+                conn = self.twitter_fetcher.cache.conn
+                if conn.in_transaction:
+                    logger.debug("已在事务中，跳过显式BEGIN")
+                else:
+                    try:
+                        conn.execute("BEGIN IMMEDIATE TRANSACTION")
+                        transaction_started = True
+                        logger.info("开启全局事务，处理完所有用户后统一提交")
+                    except Exception as e:
+                        logger.warning(f"无法开启全局事务: {e}")
 
             # 启动抓取与处理的生产者消费者模型
             queue: asyncio.Queue = asyncio.Queue()
@@ -1113,29 +1174,13 @@ class TweetScheduler:
                         if not tweets:
                             continue
 
-                        transaction_started = False
-                        if self.twitter_fetcher.cache.use_sqlite:
-                            conn = self.twitter_fetcher.cache.conn
-                            if conn.in_transaction:
-                                logger.debug(f"Worker {worker_id} @{username}: 已在事务中，跳过显式BEGIN")
-                            else:
-                                try:
-                                    conn.execute("BEGIN IMMEDIATE TRANSACTION")
-                                    transaction_started = True
-                                except Exception as e:
-                                    logger.warning(f"Worker {worker_id} @{username}: 无法开启事务: {e}")
+                        # 不再为每个用户开启事务，使用全局事务
                         try:
                             await self.process_user_tweets(username, tweets)
-                            if transaction_started:
-                                self.twitter_fetcher.cache.conn.commit()
                         except KeyboardInterrupt:
-                            if transaction_started:
-                                self.twitter_fetcher.cache.conn.rollback()
                             logger.warning(f"Worker {worker_id} @{username}: 中断，停止处理")
                             raise
                         except Exception as e:
-                            if transaction_started:
-                                self.twitter_fetcher.cache.conn.rollback()
                             logger.error(f"Worker {worker_id} @{username}: 处理推文失败: {e}")
                     finally:
                         queue.task_done()
@@ -1149,10 +1194,22 @@ class TweetScheduler:
             for worker in workers:
                 await worker
 
+            # 所有用户处理完成后，统一提交事务
+            if transaction_started:
+                self.twitter_fetcher.cache.conn.commit()
+                logger.info("所有用户处理完成，事务已提交")
+            
             logger.info("所有订阅用户检查完成")
 
+        except KeyboardInterrupt:
+            if transaction_started:
+                self.twitter_fetcher.cache.conn.rollback()
+                logger.warning("检测到中断，事务已回滚")
+            raise
         except Exception as e:
-            logger.error(f"检查订阅用户时发生错误: {e}")
+            if transaction_started:
+                self.twitter_fetcher.cache.conn.rollback()
+                logger.error(f"检查订阅用户时发生错误，事务已回滚: {e}")
             raise
     
     async def check_pending_users(self):
@@ -1187,65 +1244,75 @@ class TweetScheduler:
             logger.error(f"检查待处理用户时发生错误: {e}")
     
     async def _process_pending_batch(self, chat_id: str, usernames: List[str]):
-        """处理一批待处理用户（按用户细粒度事务）"""
+        """处理一批待处理用户（处理完所有用户后统一提交事务）"""
         total_new_tweets = 0
+        transaction_started = False
 
         logger.info(f"开始处理 {len(usernames)} 个延迟订阅用户: {usernames}")
 
-        for username in usernames:
-            logger.info(f"处理延迟用户 @{username}")
+        # 开启全局事务
+        if self.twitter_fetcher.cache.use_sqlite:
+            conn = self.twitter_fetcher.cache.conn
+            if conn.in_transaction:
+                logger.debug("待处理批次: 已在事务中，跳过显式BEGIN")
+            else:
+                try:
+                    conn.execute("BEGIN IMMEDIATE TRANSACTION")
+                    transaction_started = True
+                    logger.info("待处理批次: 开启全局事务")
+                except Exception as e:
+                    logger.warning(f"待处理批次: 无法开启事务: {e}")
 
-            # 检查是否为新用户
-            user_state = self.twitter_fetcher.cache.get_user_state(username)
-            is_new_user = user_state.last_timestamp == 0
+        try:
+            for username in usernames:
+                logger.info(f"处理延迟用户 @{username}")
 
-            # 获取推文
-            try:
-                tweets = await self.twitter_fetcher.fetch_user_tweets(
-                    username,
-                    get_all_for_new_user=is_new_user
-                )
-            except UserNotFoundError:
-                await self._handle_user_not_found(username)
-                continue
+                # 检查是否为新用户
+                user_state = self.twitter_fetcher.cache.get_user_state(username)
+                is_new_user = user_state.last_timestamp == 0
 
-            if not tweets:
-                logger.info(f"@{username} 暂无新推文")
-                continue
+                # 获取推文
+                try:
+                    tweets = await self.twitter_fetcher.fetch_user_tweets(
+                        username,
+                        get_all_for_new_user=is_new_user
+                    )
+                except UserNotFoundError:
+                    await self._handle_user_not_found(username)
+                    continue
 
-            transaction_started = False
-            if self.twitter_fetcher.cache.use_sqlite:
-                conn = self.twitter_fetcher.cache.conn
-                if conn.in_transaction:
-                    logger.debug(f"待处理 @{username}: 已在事务中，跳过显式BEGIN")
-                else:
-                    try:
-                        conn.execute("BEGIN IMMEDIATE TRANSACTION")
-                        transaction_started = True
-                    except Exception as e:
-                        logger.warning(f"待处理 @{username}: 无法开启事务，改为非事务模式: {e}")
+                if not tweets:
+                    logger.info(f"@{username} 暂无新推文")
+                    continue
 
-            try:
-                total_new_tweets += len(tweets)
-                logger.info(f"@{username} 获取到 {len(tweets)} 条推文")
+                try:
+                    total_new_tweets += len(tweets)
+                    logger.info(f"@{username} 获取到 {len(tweets)} 条推文")
 
-                for tweet in tweets:
-                    await self.process_user_tweets(username, [tweet])
+                    for tweet in tweets:
+                        await self.process_user_tweets(username, [tweet])
 
-                if transaction_started:
-                    self.twitter_fetcher.cache.conn.commit()
-            except KeyboardInterrupt:
-                if transaction_started:
-                    self.twitter_fetcher.cache.conn.rollback()
-                logger.warning(f"待处理 @{username}: 检测到用户中断，终止批次处理")
-                raise
-            except Exception as e:
-                if transaction_started:
-                    self.twitter_fetcher.cache.conn.rollback()
-                logger.error(f"待处理 @{username}: 处理失败: {e}")
-                raise
+                except Exception as e:
+                    logger.error(f"待处理 @{username}: 处理失败: {e}")
+                    raise
 
-        logger.info(f"延迟处理完成，共推送 {total_new_tweets} 条推文，群聊 {chat_id}")
+            # 所有用户处理完成后，统一提交事务
+            if transaction_started:
+                self.twitter_fetcher.cache.conn.commit()
+                logger.info(f"待处理批次完成，事务已提交，共推送 {total_new_tweets} 条推文")
+            
+            logger.info(f"延迟处理完成，共推送 {total_new_tweets} 条推文，群聊 {chat_id}")
+            
+        except KeyboardInterrupt:
+            if transaction_started:
+                self.twitter_fetcher.cache.conn.rollback()
+            logger.warning(f"待处理批次: 检测到用户中断，事务已回滚")
+            raise
+        except Exception as e:
+            if transaction_started:
+                self.twitter_fetcher.cache.conn.rollback()
+            logger.error(f"待处理批次: 处理失败，事务已回滚: {e}")
+            raise
 
     async def _handle_user_not_found(self, username: str):
         """当用户不存在时：删除所有订阅并通知相关群聊"""

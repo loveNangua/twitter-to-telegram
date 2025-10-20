@@ -1,0 +1,30 @@
+version: '3.8'
+
+services:
+  twitter-bot:
+    build: .
+    container_name: twitter-to-telegram-bot
+    restart: always
+    volumes:
+      # 数据库和配置文件挂载（本地 → 容器）
+      - ./bot_config.json:/app/data/bot_config.json:ro
+      - ./subscriptions.db:/app/data/subscriptions.db
+      - ./subscriptions.db-shm:/app/data/subscriptions.db-shm
+      - ./subscriptions.db-wal:/app/data/subscriptions.db-wal
+      - ./tweet_cache.db:/app/data/tweet_cache.db
+      - ./tweet_cache.db-shm:/app/data/tweet_cache.db-shm
+      - ./tweet_cache.db-wal:/app/data/tweet_cache.db-wal
+      # 日志文件
+      - ./logs:/app/logs
+      # 临时文件目录
+      - ./temp_media:/app/temp_media
+      - ./downloads:/app/downloads
+    environment:
+      - TZ=Asia/Shanghai
+      - PYTHONUNBUFFERED=1
+    command: python bot_main.py --config /app/data/bot_config.json
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

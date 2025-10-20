@@ -1,0 +1,60 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+ENV/
+
+# 日志文件
+*.log
+*.log.*
+bot.log
+bot_error.log
+bot_run.log
+
+# 数据库文件（通过 volume 挂载）
+*.db
+*.db-shm
+*.db-wal
+
+# 临时文件
+temp_media/
+downloads/
+testfile
+cache.db
+
+# IDE
+.vscode/
+.idea/
+.claude/
+.DS_Store
+
+# Git
+.git/
+.gitignore
+
+# 文档（不需要在镜像里）
+*.md
+!README.md
+
+# SQL 脚本
+*.sql
+
+# 配置示例
+bot_config.example.json
+
+# 旧文件
+CFScraper.py
+send_test_message.py
+replay_cache_transaction.py
+start_bot.sh
+all_users.txt
+subscriptions.json
+
+# 部署脚本
+clean_project.sh
+deploy_pack.sh
+*.tar.gz

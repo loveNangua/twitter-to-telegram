@@ -104,6 +104,7 @@ python bot_main.py
 ```json
 {
   "bot_token": "YOUR_BOT_TOKEN_HERE",
+  "twitter_api_url": "http://188.239.16.232:1200/sotwe/user",
   "check_interval": 300,
   "max_video_size_mb": 50,
   "max_subscriptions_per_chat": 100,
@@ -125,6 +126,7 @@ python bot_main.py
 | 配置项 | 类型 | 默认值 | 说明 |
 |--------|------|--------|------|
 | `bot_token` | string | - | Telegram Bot Token |
+| `twitter_api_url` | string | http://188.239.16.232:1200/sotwe/user | Twitter API 基础 URL（RSS Hub） |
 | `check_interval` | int | 300 | 检查新推文的间隔（秒） |
 | `max_video_size_mb` | int | 50 | 视频文件大小限制（MB） |
 | `max_subscriptions_per_chat` | int | 100 | 每个群聊最大订阅数 |

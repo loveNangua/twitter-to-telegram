@@ -1,0 +1,24 @@
+version: '3.8'
+
+services:
+  twitter-bot-test:
+    build: .
+    container_name: twitter-bot-test
+    volumes:
+      # 只读挂载数据库（不写入）
+      - ./bot_config.json:/app/data/bot_config.json:ro
+      - ./subscriptions.db:/app/data/subscriptions.db:ro
+      - ./subscriptions.db-shm:/app/data/subscriptions.db-shm:ro
+      - ./subscriptions.db-wal:/app/data/subscriptions.db-wal:ro
+      - ./tweet_cache.db:/app/data/tweet_cache.db:ro
+      - ./tweet_cache.db-shm:/app/data/tweet_cache.db-shm:ro
+      - ./tweet_cache.db-wal:/app/data/tweet_cache.db-wal:ro
+      # 日志目录
+      - ./logs:/app/logs
+    environment:
+      - TZ=Asia/Shanghai
+      - PYTHONUNBUFFERED=1
+    # 测试命令：运行测试脚本
+    command: python test_fetch_and_send.py --max-tweets 1 --config /app/data/bot_config.json
+    # 测试容器不自动重启
+    restart: "no"
